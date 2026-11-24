@@ -91,7 +91,7 @@ jobs:
             if [ -d "$dir/out" ] && [ ! -f "$dir/output" ]; then
               stale="incomplete"
             elif [ -f "$dir/output" ]; then
-              for path in $(sed -n 's/^cargo::\{0,1\}rustc-link-search=\(native=\)\{0,1\}//p' "$dir/output"); do
+              for path in $(sed -n 's/^cargo::\{0,1\}rustc-link-search=\([a-z]*=\)\{0,1\}//p' "$dir/output"); do
                 if [ ! -e "$path" ]; then stale="missing $path"; fi
               done
             fi
@@ -333,13 +333,22 @@ jobs:
           if [ -f eval-out/cohere/retrieval-report.md ]; then cat eval-out/cohere/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f eval-out/cohere/parse-report.md ]; then cat eval-out/cohere/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
+      - name: Encrypt artifact eval-out
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "eval-out" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "eval-out" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/eval-out.tgz.enc"
+          fi
+
       - uses: actions/upload-artifact@v4
         if: success() || failure()
         with:
           name: eval-out
-          path: eval-out
+          path: ${{ runner.temp }}/eval-out.tgz.enc
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 1
 
       - name: Dependency policy
         if: success() || failure()
@@ -347,19 +356,37 @@ jobs:
           cargo tree -i webpki-roots -e normal || true
           cargo deny check licenses bans sources advisories
 
+      - name: Encrypt artifact fmt-patch
+        if: failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "fmt.patch" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "fmt.patch" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/fmt-patch.tgz.enc"
+          fi
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: fmt-patch
-          path: fmt.patch
+          path: ${{ runner.temp }}/fmt-patch.tgz.enc
           if-no-files-found: ignore
           retention-days: 1
+
+      - name: Encrypt artifact cargo-lock
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "Cargo.lock" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "Cargo.lock" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/cargo-lock.tgz.enc"
+          fi
 
       - uses: actions/upload-artifact@v4
         if: success() || failure()
         with:
           name: cargo-lock
-          path: Cargo.lock
+          path: ${{ runner.temp }}/cargo-lock.tgz.enc
           retention-days: 1
 
       - name: Lockfile gate

@@ -1,0 +1,367 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository to build"
+        required: true
+        type: string
+      cohere_eval:
+        description: "Also run the retrieval evaluation with real Cohere"
+        type: boolean
+        default: false
+      agent_eval:
+        description: "Also run the agent evaluation with a real model"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env:
+          POSTGRES_USER: contextual
+          POSTGRES_PASSWORD: contextual
+          POSTGRES_DB: contextual_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contextual -d contextual_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install
+          df -h /
+          rustc --version
+
+      - name: Format
+        run: |
+          if ! cargo fmt --all -- --check > /dev/null 2>&1; then
+            cargo fmt --all
+            git diff > fmt.patch
+            git checkout -- .
+            echo "::error::cargo fmt changes needed (see fmt-patch artifact)"
+            exit 1
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          cache-on-failure: true
+
+      - name: Drop half-built build-script outputs
+        if: success() || failure()
+        run: |
+          # A cache saved by a cancelled run can hold half-written build-script output:
+          # an OUT_DIR without the `output` file cargo writes on success, or a DuckDB source
+          # tree (target/duckdb-sources/<key>) without its `.complete` marker, which makes
+          # libduckdb-sys fail with "Directory not empty". Remove only those incomplete parts.
+          # A finished build script whose recorded link-search path no longer exists (ort-sys
+          # pointing at a download outside the cache) is rerun too: its directory and its
+          # fingerprint are dropped so cargo runs it again.
+          for dir in target/*/build/*/; do
+            stale=""
+            if [ -d "$dir/out" ] && [ ! -f "$dir/output" ]; then
+              stale="incomplete"
+            elif [ -f "$dir/output" ]; then
+              for path in $(sed -n 's/^cargo::\{0,1\}rustc-link-search=\(native=\)\{0,1\}//p' "$dir/output"); do
+                if [ ! -e "$path" ]; then stale="missing $path"; fi
+              done
+            fi
+            if [ -n "$stale" ]; then
+              unit=$(basename "$dir")
+              profile=$(dirname "$(dirname "$dir")")
+              echo "removing $dir ($stale)"
+              rm -rf "$dir" "$profile/.fingerprint/$unit"
+            fi
+          done
+          for dir in target/duckdb-sources/*/; do
+            if [ -d "$dir" ] && [ ! -f "$dir/.complete" ]; then
+              echo "removing incomplete $dir"
+              rm -rf "$dir"
+            fi
+          done
+
+      - name: Lockfile
+        if: success() || failure()
+        run: |
+          if [ -f Cargo.lock ]; then cp Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"; else : > "$RUNNER_TEMP/Cargo.lock.before"; fi
+          cargo metadata --format-version 1 > /dev/null
+          if ! cmp -s Cargo.lock "$RUNNER_TEMP/Cargo.lock.before"; then
+            echo "::error::Cargo.lock changed; commit the cargo-lock artifact"
+            echo "LOCK_CHANGED=1" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/cache@v4
+        if: success() || failure()
+        with:
+          path: .models
+          key: models-${{ hashFiles('models/manifest.json') }}
+
+      - name: Models
+        if: success() || failure()
+        run: python3 scripts/fetch_models.py
+
+      - name: Clippy
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test
+        if: success() || failure()
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_REQUIRE_POSTGRES: "1"
+        run: cargo test --workspace --all-features --no-fail-fast
+
+      - uses: taiki-e/install-action@v2
+        if: success() || failure()
+        with:
+          tool: cargo-deny
+
+      - uses: actions/cache/restore@v4
+        id: renderers-cache
+        if: success() || failure()
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+
+      - name: Build renderers
+        id: renderers
+        if: success() || failure()
+        run: |
+          set -e
+          dest="$RUNNER_TEMP/renderers"
+          mkdir -p "$dest"
+          for spec in wordcraft:wordcraft-cli:079f478bd85df7bcc567e3bafa7d7219096f9c3c deckcraft:deckcraft-cli:7cc73ab1895ed2e30c8afbcada20c70b9ea0a440; do
+            name="${spec%%:*}"; rest="${spec#*:}"; package="${rest%%:*}"; commit="${rest#*:}"
+            src="$RUNNER_TEMP/src-$name"
+            git init --quiet "$src"
+            git -C "$src" fetch --quiet --depth 1 "https://github.com/storytold/$name.git" "$commit"
+            git -C "$src" checkout --quiet FETCH_HEAD
+            test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+            sed -i 's/^zip = { version = "3",/zip = { version = "9",/' "$src/Cargo.toml"
+            grep -q '^zip = { version = "9",' "$src/Cargo.toml"
+            python3 "$GITHUB_WORKSPACE/scripts/patch_renderers_zip9.py" "$name" "$src"
+            old_zip=$(grep -A1 '^name = "zip"$' "$src/Cargo.lock" | sed -n 's/^version = "\(3\.[^"]*\)"$/\1/p' | head -1)
+            if [ -n "$old_zip" ]; then
+              cargo update --quiet --manifest-path "$src/Cargo.toml" -p "zip@$old_zip" --precise 9.1.0
+            fi
+            if grep -A1 '^name = "zip"$' "$src/Cargo.lock" | grep -q '^version = "[0-8]\.'; then
+              echo "an old zip version is still in $name" >&2
+              exit 1
+            fi
+            if grep -A1 '^name = "rustix"$' "$src/Cargo.lock" | grep -qx 'version = "1.1.5"'; then
+              cargo update --quiet --manifest-path "$src/Cargo.toml" -p rustix@1.1.5 --precise 1.1.6
+            fi
+            grep -A1 -E '^name = "(zip|rustix)"$' "$src/Cargo.lock" | grep -v '^--$' | paste - - | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ ! -x "$dest/$package" ]; then
+              cargo build --release --locked -p "$package" --manifest-path "$src/Cargo.toml" --target-dir "$RUNNER_TEMP/target-$name"
+              cp "$RUNNER_TEMP/target-$name/release/$package" "$dest/$package"
+              strip "$dest/$package" || true
+            fi
+            echo "$package $(stat -c %s "$dest/$package") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "built=1" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/save@v4
+        if: (success() || failure()) && steps.renderers.outputs.built == '1' && steps.renderers-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+
+      - name: Renderers work without network
+        if: success() || failure()
+        run: |
+          set -e
+          out="$RUNNER_TEMP/offline"
+          mkdir -p "$out"
+          sudo unshare --net -- "$RUNNER_TEMP/renderers/wordcraft-cli" render eval/docx/files/t01_headings.docx "$out/word.png" --page 1 --scale 1
+          sudo unshare --net -- "$RUNNER_TEMP/renderers/deckcraft-cli" render eval/pptx/files/p01_titles.pptx --slide 0 --scale 1 "$out/slide.png"
+          test -s "$out/word.png"
+          test -s "$out/slide.png"
+          echo "renderers produced pages inside a network namespace with no interfaces up" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Renderer licenses and advisories
+        if: success() || failure()
+        run: |
+          failed=0
+          for spec in wordcraft:wordcraft-cli deckcraft:deckcraft-cli; do
+            name="${spec%%:*}"; package="${spec##*:}"
+            src="$RUNNER_TEMP/src-$name"
+            { printf '[graph]\nexclude = ["epaint_default_fonts"]\n'; grep -v -e '^all-features = true$' -e '^\[graph\]$' "$GITHUB_WORKSPACE/deny.toml"; } > "$src/deny.toml"
+            manifest=$(cargo metadata --manifest-path "$src/Cargo.toml" --no-deps --format-version 1 | jq -r --arg p "$package" '.packages[] | select(.name == $p) | .manifest_path')
+            echo "checking $package at $manifest"
+            if ! (cd "$src" && cargo deny --manifest-path "$manifest" check licenses advisories) 2> "$RUNNER_TEMP/deny-$name.txt"; then
+              failed=1
+              { echo "### $package licenses and advisories"; echo '```'; grep -E "^(error|warning)|license = |^  ├ [a-zA-Z]|RUSTSEC" "$RUNNER_TEMP/deny-$name.txt" | head -80; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            cat "$RUNNER_TEMP/deny-$name.txt"
+          done
+          exit $failed
+
+      - name: Python bindings
+        if: success() || failure()
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/.models
+          CONTEXTUAL_DOCX_RENDERER: ${{ runner.temp }}/renderers/wordcraft-cli
+          CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+        run: |
+          cargo build -p contextual-worker --bin contextual-worker
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install --quiet maturin==1.8.3
+          maturin develop --quiet -m crates/contextual-py/Cargo.toml
+          python crates/contextual-py/tests/smoke.py
+
+      - name: Corpus
+        if: success() || failure()
+        run: |
+          git clone --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
+          git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx html md csv rtf odf doc xls ppt epub tiff webp email latex asciidoc jats mhtml pages numbers keynote; do printf 'tests/data/%s/sources ' "$f"; done)
+
+      - name: Agent evaluation
+        if: success() || failure()
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+        run: |
+          . "$RUNNER_TEMP/venv/bin/activate"
+          config="$RUNNER_TEMP/agent-eval.toml"
+          {
+            echo '[parser]'
+            echo "models_dir = \"$GITHUB_WORKSPACE/.models\""
+            echo '[storage]'
+            echo 'postgres_url_env = "CONTEXTUAL_TEST_POSTGRES_URL"'
+            echo "blob_dir = \"$RUNNER_TEMP/agent-blobs\""
+            echo '[providers.embedding]'
+            echo 'provider = "fake"'
+            echo 'dimensions = 64'
+            echo '[providers.rerank]'
+            echo 'provider = "fake"'
+          } > "$config"
+          worker="$GITHUB_WORKSPACE/target/debug/contextual-worker"
+          python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode scripted --out eval-out/agent-scripted --min-accuracy 1.0
+          cat eval-out/agent-scripted/agent-report.md >> "$GITHUB_STEP_SUMMARY"
+          python eval/agent/mock_llm.py --port 8765 &
+          mock=$!
+          sleep 2
+          status=0
+          AGENT_BASE_URL=http://127.0.0.1:8765/v1 AGENT_MODEL=mock python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode llm --only-planned --out eval-out/agent-mock --min-accuracy 1.0 || status=1
+          kill $mock
+          cat eval-out/agent-mock/agent-report.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Agent evaluation with a real model
+        if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.agent_eval
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+          AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
+          AGENT_MODEL: ${{ secrets.AGENT_MODEL }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: |
+          . "$RUNNER_TEMP/venv/bin/activate"
+          if [ -z "$AGENT_API_KEY" ] || [ -z "$AGENT_BASE_URL" ] || [ -z "$AGENT_MODEL" ]; then
+            echo "skipped: the AGENT_BASE_URL, AGENT_MODEL and AGENT_API_KEY secrets are needed" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$RUNNER_TEMP/agent-eval.toml" --mode llm --out eval-out/agent-llm
+          cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Parse corpus evaluation
+        if: success() || failure()
+        env:
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/.models
+          CONTEXTUAL_EVAL_OUT: ${{ github.workspace }}/eval-out
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_DOCX_RENDERER: ${{ runner.temp }}/renderers/wordcraft-cli
+          CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+          CONTEXTUAL_REQUIRE_RENDERERS: "1"
+        run: |
+          status=0
+          cargo test -p contextual-worker --test render -- --nocapture || status=1
+          cargo test -p contextual-worker --test corpus -- --nocapture || status=1
+          CONTEXTUAL_REQUIRE_RETRIEVAL_EVAL=1 CONTEXTUAL_REQUIRE_CORPUS=1 cargo test -p contextual-worker --test retrieval_eval -- --nocapture || status=1
+          if [ -f eval-out/parse-report.md ]; then cat eval-out/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f eval-out/retrieval-report.md ]; then cat eval-out/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit $status
+
+      - name: Retrieval evaluation with Cohere
+        if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.cohere_eval
+        env:
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          CONTEXTUAL_EVAL_PROVIDERS: cohere
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/.models
+          CONTEXTUAL_EVAL_OUT: ${{ github.workspace }}/eval-out/cohere
+        run: |
+          if [ -z "$COHERE_API_KEY" ]; then
+            echo "skipped: the COHERE_API_KEY secret is not set" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cargo test -p contextual-worker --test retrieval_eval -- --nocapture
+          cargo test -p contextual-worker --test corpus -- --nocapture
+          if [ -f eval-out/cohere/retrieval-report.md ]; then cat eval-out/cohere/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f eval-out/cohere/parse-report.md ]; then cat eval-out/cohere/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: eval-out
+          path: eval-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Dependency policy
+        if: success() || failure()
+        run: |
+          cargo tree -i webpki-roots -e normal || true
+          cargo deny check licenses bans sources advisories
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fmt-patch
+          path: fmt.patch
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          retention-days: 1
+
+      - name: Lockfile gate
+        if: success() || failure()
+        run: test -z "${LOCK_CHANGED:-}"

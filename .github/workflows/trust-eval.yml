@@ -1,0 +1,79 @@
+name: trust-eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  trust-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          cache-on-failure: true
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+
+      - name: Data
+        run: |
+          pip install --quiet pyarrow==26.0.1
+          python -I eval/trust_data.py "$RUNNER_TEMP/data"
+          rm -rf "$RUNNER_TEMP/data/_dl"
+          ls "$RUNNER_TEMP/data"
+
+      - name: Build
+        working-directory: src
+        run: cargo build --release -p contextual-worker --example trust_eval
+
+      - name: Run
+        working-directory: src
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          for role in "$RUNNER_TEMP"/data/*/; do
+            r=$(basename "$role")
+            ./target/release/examples/trust_eval "$role" > "$RUNNER_TEMP/out/rendered__$r.jsonl" || true
+            ./target/release/examples/trust_eval --image-free "$role" > "$RUNNER_TEMP/out/imagefree__$r.jsonl" || true
+          done
+          wc -l "$RUNNER_TEMP"/out/*.jsonl
+
+      - name: Summary
+        run: python -I eval/trust_summary.py "$RUNNER_TEMP/out"
+
+      - name: Encrypt results
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: tar czf - -C "$RUNNER_TEMP" out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/trust-eval.tgz.enc"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trust-eval
+          path: ${{ runner.temp }}/trust-eval.tgz.enc
+          retention-days: 3

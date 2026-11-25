@@ -1,0 +1,400 @@
+name: e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository"
+        required: true
+        default: e2e
+        type: string
+      mode:
+        description: "probe (a few files per set) or full"
+        required: true
+        default: probe
+        type: choice
+        options: [probe, full]
+      sets:
+        description: "Comma list of sets"
+        required: true
+        default: "odb,tables,hrdoc,pmc,cracked,qasper,tatdqa,dude,longdoc,vidore,office,corpus"
+        type: string
+      data_version:
+        description: "Salt for the data caches"
+        required: true
+        default: "v1"
+        type: string
+      parse_run:
+        description: "Reuse the binary and parse artifacts of this earlier run (only the evaluations run)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  E2E_MODE: ${{ inputs.mode }}
+  E2E_DATA: /home/runner/e2e-data
+  E2E_OUT: /home/runner/e2e-out
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      sets: ${{ steps.p.outputs.sets }}
+      shards: ${{ steps.p.outputs.shards }}
+      evals: ${{ steps.p.outputs.evals }}
+      run_id: ${{ steps.p.outputs.run_id }}
+    steps:
+      - id: p
+        env:
+          SETS: ${{ inputs.sets }}
+          MODE: ${{ inputs.mode }}
+          REUSE: ${{ inputs.parse_run }}
+          RUN: ${{ github.run_id }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          full = dict(odb=12, tables=2, hrdoc=4, pmc=4, cracked=4, qasper=8, tatdqa=3, dude=6, longdoc=10, vidore=12, office=2, corpus=2)
+          sets = [s.strip() for s in os.environ["SETS"].split(",") if s.strip() in full]
+          shards = [dict(set=s, shard=k, n=(full[s] if os.environ["MODE"] == "full" else 1)) for s in sets
+                    for k in range(full[s] if os.environ["MODE"] == "full" else 1)]
+          evals = []
+          if "odb" in sets:
+              evals += [dict(name="odb-%s-%s" % (a, s), sets="odb") for a in ("img", "pdf") for s in ("harness", "docling")]
+          if "tables" in sets:
+              evals.append(dict(name="tables", sets="tables"))
+          if "hrdoc" in sets or "pmc" in sets:
+              evals.append(dict(name="struct", sets=" ".join(s for s in ("hrdoc", "pmc") if s in sets)))
+          if "cracked" in sets:
+              evals.append(dict(name="trust", sets="cracked"))
+          for s in ("qasper", "tatdqa", "dude", "longdoc", "vidore"):
+              if s in sets:
+                  evals.append(dict(name="retr-" + s, sets=s))
+          evals.append(dict(name="robust", sets=""))
+          print("sets=" + json.dumps(sets))
+          print("shards=" + json.dumps(shards))
+          print("evals=" + json.dumps(evals))
+          print("run_id=" + (os.environ["REUSE"].strip() or os.environ["RUN"]))
+          EOF
+          cat "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: inputs.parse_run == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      models_key: ${{ steps.mk.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          cache-on-failure: true
+
+      - id: mk
+        run: echo "key=e2e-models-${{ hashFiles('src/models/manifest.json') }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: ${{ steps.mk.outputs.key }}
+
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py && du -sh .models
+
+      - name: Build
+        working-directory: src
+        run: cargo build --release -p contextual-worker --example e2e
+
+      - name: Package
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp src/target/release/examples/e2e "$RUNNER_TEMP/bin/"
+          find src/target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp {} "$RUNNER_TEMP/bin/" \;
+          ls -la "$RUNNER_TEMP/bin" | awk '{print $5, $9}'
+          ldd "$RUNNER_TEMP/bin/e2e" | awk '{print $1}' | sort | tr '\n' ' '; echo
+          "$RUNNER_TEMP/bin/e2e" env "$PWD/src/.models" > /dev/null && echo "binary runs"
+          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/e2e-bin.tgz.enc"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-bin
+          path: ${{ runner.temp }}/e2e-bin.tgz.enc
+          retention-days: 7
+
+  data:
+    needs: plan
+    if: inputs.parse_run == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(needs.plan.outputs.sets) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/e2e-data/${{ matrix.set }}
+          key: e2e-data-${{ matrix.set }}-${{ inputs.mode }}-${{ inputs.data_version }}
+      - name: Fetch
+        if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install --quiet -r eval/e2e/requirements.txt
+          python -I eval/e2e/data.py ${{ matrix.set }}
+          du -sh "$E2E_DATA/${{ matrix.set }}"
+      - name: Check
+        run: test -s "$E2E_DATA/${{ matrix.set }}/manifest.jsonl" && wc -l "$E2E_DATA/${{ matrix.set }}/manifest.jsonl"
+
+  parse:
+    needs: [plan, build, data]
+    if: ${{ !cancelled() && inputs.parse_run == '' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/e2e-data/${{ matrix.set }}
+          key: e2e-data-${{ matrix.set }}-${{ inputs.mode }}-${{ inputs.data_version }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: src/.models
+          key: ${{ needs.build.outputs.models_key }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-bin
+          path: ${{ runner.temp }}
+      - name: Unpack binary
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/e2e-bin.tgz.enc" | tar xzf - -C "$RUNNER_TEMP"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
+      - name: Parse
+        run: |
+          free -g | head -2
+          out="$E2E_OUT/${{ matrix.set }}-${{ matrix.shard }}"
+          python -I eval/e2e/run_parse.py ${{ matrix.set }} ${{ matrix.shard }} ${{ matrix.n }} "$RUNNER_TEMP/bin/e2e" "$PWD/src/.models" "$out" 300
+          mv "$out/runs.jsonl" "$out/runs-${{ matrix.set }}-${{ matrix.shard }}.jsonl"
+          for s in harness docling; do if [ -f "$out/stderr-$s.log" ]; then mv "$out/stderr-$s.log" "$out/stderr-$s-${{ matrix.set }}-${{ matrix.shard }}.log"; fi; done
+          du -sh "$out"
+      - name: Encrypt
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          out="$E2E_OUT/${{ matrix.set }}-${{ matrix.shard }}"
+          tar czf - -C "$out" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/parse-${{ matrix.set }}-${{ matrix.shard }}.tgz.enc"
+          tar czf - -C "$out" "runs-${{ matrix.set }}-${{ matrix.shard }}.jsonl" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/runs-${{ matrix.set }}-${{ matrix.shard }}.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: parse-${{ matrix.set }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/parse-${{ matrix.set }}-${{ matrix.shard }}.tgz.enc
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: runs-${{ matrix.set }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/runs-${{ matrix.set }}-${{ matrix.shard }}.tgz.enc
+          retention-days: 7
+
+  eval:
+    needs: [plan, parse]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.evals) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - name: Gold
+        run: |
+          for s in ${{ matrix.sets }}; do echo "$s" >> "$RUNNER_TEMP/sets.txt"; done
+          touch "$RUNNER_TEMP/sets.txt"
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'odb')
+        with:
+          path: /home/runner/e2e-data/odb
+          key: e2e-data-odb-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'tables')
+        with:
+          path: /home/runner/e2e-data/tables
+          key: e2e-data-tables-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'hrdoc')
+        with:
+          path: /home/runner/e2e-data/hrdoc
+          key: e2e-data-hrdoc-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'pmc')
+        with:
+          path: /home/runner/e2e-data/pmc
+          key: e2e-data-pmc-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'cracked')
+        with:
+          path: /home/runner/e2e-data/cracked
+          key: e2e-data-cracked-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'qasper')
+        with:
+          path: /home/runner/e2e-data/qasper
+          key: e2e-data-qasper-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'tatdqa')
+        with:
+          path: /home/runner/e2e-data/tatdqa
+          key: e2e-data-tatdqa-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'dude')
+        with:
+          path: /home/runner/e2e-data/dude
+          key: e2e-data-dude-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'longdoc')
+        with:
+          path: /home/runner/e2e-data/longdoc
+          key: e2e-data-longdoc-${{ inputs.mode }}-${{ inputs.data_version }}
+      - uses: actions/cache/restore@v4
+        if: contains(matrix.sets, 'vidore')
+        with:
+          path: /home/runner/e2e-data/vidore
+          key: e2e-data-vidore-${{ inputs.mode }}-${{ inputs.data_version }}
+      - name: Inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          RUN: ${{ needs.plan.outputs.run_id }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/dl" /home/runner/parsed "$E2E_OUT"
+          if [ "${{ matrix.name }}" = "robust" ]; then pat="runs-*"; else pat=""; fi
+          for s in ${{ matrix.sets }}; do
+            gh run download "$RUN" -R "${{ github.repository }}" -p "parse-$s-*" -D "$RUNNER_TEMP/dl" || echo "no parse artifacts for $s"
+          done
+          if [ -n "$pat" ]; then gh run download "$RUN" -R "${{ github.repository }}" -p "$pat" -D "$RUNNER_TEMP/dl" || true; fi
+          if [ "${{ startsWith(matrix.name, 'retr-') }}" = "true" ]; then
+            gh run download "$RUN" -R "${{ github.repository }}" -n e2e-bin -D "$RUNNER_TEMP/dl"
+          fi
+          for f in $(find "$RUNNER_TEMP/dl" -name '*.tgz.enc'); do
+            case "$(basename "$f")" in
+              e2e-bin*) openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$RUNNER_TEMP" ;;
+              *) openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C /home/runner/parsed ;;
+            esac
+          done
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
+          echo "harness $(ls /home/runner/parsed/harness 2>/dev/null | wc -l) docling $(ls /home/runner/parsed/docling 2>/dev/null | wc -l) runs $(ls /home/runner/parsed/runs-*.jsonl 2>/dev/null | wc -l)"
+      - name: Evaluate
+        run: |
+          set -e
+          name="${{ matrix.name }}"
+          case "$name" in
+            odb-*|tables)
+              git clone -q https://github.com/opendatalab/OmniDocBench "$RUNNER_TEMP/odb-eval"
+              git -C "$RUNNER_TEMP/odb-eval" checkout -q 7ddb8df411ad9bd2fff139acafe0ed16aa1694fe
+              pip install --quiet -r eval/e2e/requirements-odb.txt
+              ;;
+            retr-*)
+              pip install --quiet -r eval/e2e/requirements.txt
+              ;;
+          esac
+          case "$name" in
+            odb-*)
+              arm=$(echo "$name" | cut -d- -f2); sys=$(echo "$name" | cut -d- -f3)
+              python eval/e2e/eval_odb.py run "$arm" "$sys" /home/runner/parsed "$RUNNER_TEMP/odb-eval" "$E2E_OUT/odb"
+              ;;
+            tables) python eval/e2e/eval_tables.py /home/runner/parsed "$RUNNER_TEMP/odb-eval" "$E2E_OUT" ;;
+            struct) python -I eval/e2e/eval_struct.py /home/runner/parsed "$E2E_OUT" ;;
+            trust) python -I eval/e2e/eval_trust.py /home/runner/parsed "$E2E_OUT" ;;
+            robust) python -I eval/e2e/eval_robust.py "$E2E_OUT" /home/runner/parsed/runs-*.jsonl ;;
+            retr-*) python -I eval/e2e/eval_retrieval.py "${name#retr-}" /home/runner/parsed "$RUNNER_TEMP/bin/e2e" "$E2E_OUT" 3 ;;
+          esac
+      - name: Encrypt
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p "$E2E_OUT"
+          tar czf - -C "$E2E_OUT" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/eval-${{ matrix.name }}.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: eval-${{ matrix.name }}
+          path: ${{ runner.temp }}/eval-${{ matrix.name }}.tgz.enc
+          retention-days: 7
+
+  report:
+    needs: [plan, eval]
+    if: ${{ !cancelled() && contains(inputs.sets, 'odb') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/e2e-data/odb
+          key: e2e-data-odb-${{ inputs.mode }}-${{ inputs.data_version }}
+      - name: OmniDocBench report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl" "$E2E_OUT"
+          gh run download "${{ github.run_id }}" -R "${{ github.repository }}" -p "eval-odb-*" -D "$RUNNER_TEMP/dl"
+          for f in $(find "$RUNNER_TEMP/dl" -name '*.tgz.enc'); do
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$E2E_OUT"
+          done
+          python3 -I eval/e2e/eval_odb.py report "$E2E_OUT/odb"
+      - name: Encrypt
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p "$E2E_OUT/odb"
+          tar czf - -C "$E2E_OUT" odb/odb-summary.json 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/eval-odb-report.tgz.enc" || true
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: eval-odb-report
+          path: ${{ runner.temp }}/eval-odb-report.tgz.enc
+          retention-days: 7
+          if-no-files-found: ignore

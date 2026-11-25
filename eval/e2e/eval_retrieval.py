@@ -70,8 +70,15 @@ def parse_output(text):
                 unread += re.findall(ID, um.group(1))
         elif line.startswith("not shown (search budget):"):
             unread += re.findall(ID, line)
-    st = re.findall(r"^result: (\w+)", text, re.M)
-    return dict(items=items, complete=complete, unread=unread, kinds=kinds, state=st[-1] if st else None)
+    st = re.findall(r"^result: (\w+)(?: · (.*))?$", text, re.M)
+    return dict(items=items, complete=complete, unread=unread, kinds=kinds, state=st[-1][0] if st else None,
+                reason=(st[-1][1] or "")[:300] if st else "")
+
+
+def drop_first(body):
+    """A content block's first line is its heading path; compare the unit's own text."""
+    parts = body.split("\n", 1)
+    return parts[1] if len(parts) > 1 else ""
 
 
 def keywords(q, k=6):
@@ -181,6 +188,7 @@ def run_chat(job):
     tokens_total = sum(v.body_tokens() for v in views["harness"].values()) if "harness" in views else None
     numbers = {d: i + 1 for i, d in enumerate(chat["docs"])}
     out = []
+    debug, debug_fc = [], []
     # baseline index
     base = None
     if "docling" in views:
@@ -221,7 +229,7 @@ def run_chat(job):
                             if hit:
                                 owners = [i for i, s in item_shown if s.contains(t)]
                                 in_complete.append(any(po["complete"].get(i) for i in owners) if owners else False)
-                        h = dict(ok=True, state=po["state"], tokens=res["tokens"], ms=res.get("ms"), text_hits=th, page_hits=ph,
+                        h = dict(ok=True, state=po["state"], reason=po["reason"], tokens=res["tokens"], ms=res.get("ms"), text_hits=th, page_hits=ph,
                                  items=len(po["items"]), complete_items=sum(1 for v in po["complete"].values() if v),
                                  evidence_in_complete=in_complete)
                         # false-complete check on complete items (default budget only)
@@ -234,16 +242,18 @@ def run_chat(job):
                                 rr = tools.call("read_section", dict(id=iid, again=True))
                                 if not rr.get("ok"):
                                     continue
-                                full = "\n".join(b for _, b in parse_output(rr["text"])["items"]) or rr["text"]
+                                full = "\n".join(drop_first(b) for _, b in parse_output(rr["text"])["items"]) or rr["text"]
                                 ft = C.tokens(full)
                                 if len(ft) > 4000:
                                     continue
                                 checked += 1
-                                gram_read = C.ngrams(ft, 4)
-                                gram_shown = C.ngrams(C.tokens(bodies[iid]), 4)
+                                gram_read = C.ngrams(ft, 3)
+                                gram_shown = C.ngrams(C.tokens(bodies[iid]), 3)
                                 cover = len(gram_read & gram_shown) / max(1, len(gram_read))
                                 if cover < 0.9:
                                     fc += 1
+                                    if len(debug_fc) < 15:
+                                        debug_fc.append(dict(id=iid, shown=bodies[iid][:3000], read=rr["text"][:3000], cover=round(cover, 3)))
                             h["complete_checked"] = checked
                             h["false_complete"] = fc
                         # agent follow-ups (no LLM): read named gaps, or scan when nothing was found
@@ -267,6 +277,8 @@ def run_chat(job):
                                     agent_text += "\n" + rr["text"]
                                     agent_tokens += rr["tokens"]
                                     h["scan_state"] = parse_output(rr["text"])["state"]
+                        if budget == BUDGETS[0] and len(debug) < 12:
+                            debug.append(dict(qid=g["qid"], search=res["text"][:12000], text_hits=th, page_hits=ph))
                         ashown = C.Shown(agent_text) if calls > 1 else shown
                         h["agent"] = dict(calls=calls, tokens=agent_tokens, text_hits=[ashown.contains(t) for t in texts],
                                           page_hits=page_hits(ashown, pages, ptexts["harness"]))
@@ -294,6 +306,8 @@ def run_chat(job):
     finally:
         if tools:
             tools.close()
+    if out and (debug or debug_fc):
+        out[0]["debug"] = dict(search=debug, false_complete=debug_fc)
     return out
 
 

@@ -244,12 +244,10 @@ def run_chat(job):
                                     continue
                                 full = "\n".join(drop_first(b) for _, b in parse_output(rr["text"])["items"]) or rr["text"]
                                 ft = C.tokens(full)
-                                if len(ft) > 4000:
+                                if len(ft) > 4000 or not ft:
                                     continue
                                 checked += 1
-                                gram_read = C.ngrams(ft, 3)
-                                gram_shown = C.ngrams(C.tokens(bodies[iid]), 3)
-                                cover = len(gram_read & gram_shown) / max(1, len(gram_read))
+                                cover = 1.0 if C.Shown(bodies[iid]).contains(full, 0.9) else 0.0
                                 if cover < 0.9:
                                     fc += 1
                                     if len(debug_fc) < 15:
@@ -277,6 +275,17 @@ def run_chat(job):
                                     agent_text += "\n" + rr["text"]
                                     agent_tokens += rr["tokens"]
                                     h["scan_state"] = parse_output(rr["text"])["state"]
+                        # the same search with the question reduced to its content words (no LLM)
+                        kw = keywords(g["question"], 8)
+                        if budget == BUDGETS[0] and kw:
+                            kargs = dict(args, query=" ".join(kw))
+                            tools.req(dict(op="reset"))
+                            kr = tools.call("search", kargs)
+                            if kr.get("ok"):
+                                ks = C.Shown(kr["text"])
+                                h["keywords"] = dict(state=parse_output(kr["text"])["state"], tokens=kr["tokens"],
+                                                     text_hits=[ks.contains(t) for t in texts], page_hits=page_hits(ks, pages, ptexts["harness"]))
+                            tools.req(dict(op="reset"))
                         if budget == BUDGETS[0] and len(debug) < 12:
                             debug.append(dict(qid=g["qid"], search=res["text"][:12000], text_hits=th, page_hits=ph))
                         ashown = C.Shown(agent_text) if calls > 1 else shown
@@ -299,6 +308,12 @@ def run_chat(job):
                     shown = C.Shown(text)
                     rec["docling"] = dict(ok=True, tokens=used, text_hits=[shown.contains(t) for t in texts],
                                           page_hits=page_hits(shown, pages, ptexts["docling"]))
+                    ht = (rec.get("harness") or {}).get("tokens")
+                    if ht:
+                        mtext, mused = pack(chunks, order, ht, enc)
+                        ms = C.Shown(mtext)
+                        rec["docling_matched"] = dict(ok=True, tokens=mused, text_hits=[ms.contains(t) for t in texts],
+                                                      page_hits=page_hits(ms, pages, ptexts["docling"]))
                     d0 = doc_filter[0] if doc_filter else None
                     rec["docling_findable_text"] = [any(fulltext["docling"][d].contains(t) for d in ([d0] if d0 else chat["docs"])) for t in texts]
                     rec["docling_findable_pages"] = findable_pages(pages, ptexts["docling"])
@@ -343,7 +358,7 @@ def summarize(set_name, rows):
             sub = [r for r in rs if scope == "all" or not r.get("full_context")]
             key = "%d|%s" % (budget, scope)
             s = dict(questions=len(sub))
-            for sysname in ("harness", "docling"):
+            for sysname in ("harness", "docling", "docling_matched"):
                 ev_rec, all_ev, toks, ids_rec, ids_all = [], [], [], {}, {}
                 for r in sub:
                     x = r.get(sysname)
@@ -362,8 +377,22 @@ def summarize(set_name, rows):
                 s[sysname + "_ids"] = (ids_rec, ids_all)
             a_rec, a_all = s.pop("docling_ids")
             b_rec, b_all = s.pop("harness_ids")
+            m_rec, m_all = s.pop("docling_matched_ids")
             s["paired_recall"] = C.paired(a_rec, b_rec)
             s["paired_all_evidence"] = C.paired(a_all, b_all)
+            s["paired_recall_matched_tokens"] = C.paired(m_rec, b_rec)
+            s["paired_all_evidence_matched_tokens"] = C.paired(m_all, b_all)
+            kw_rec, kw_all, kw_states = [], [], collections.Counter()
+            for r in sub:
+                k = (r.get("harness") or {}).get("keywords")
+                if not k:
+                    continue
+                hits = (k.get("text_hits") or []) + (k.get("page_hits") or [])
+                kw_states[k.get("state")] += 1
+                if hits:
+                    kw_rec.append(sum(1 for x in hits if x) / len(hits))
+                    kw_all.append(1.0 if all(hits) else 0.0)
+            s["keyword_query"] = dict(n=len(kw_rec), evidence_recall=C.boot_mean(kw_rec), all_evidence=C.boot_mean(kw_all), states=dict(kw_states))
             # agent arm and states (harness only)
             ag_rec, ag_all, ag_tok, states, fc, chk, inc, sc = [], [], [], collections.Counter(), 0, 0, [], collections.Counter()
             for r in sub:
@@ -447,6 +476,16 @@ def main():
             C.ci(pa["diff"], pa["lo"], pa["hi"]) if pa else "–", C.fmt(a["evidence_recall"][0]), C.fmt(a["all_evidence"][0]),
             C.fmt(a["mean_tokens"], 0), "%s/%s" % (s["false_complete"]["false"], s["false_complete"]["items_checked"]),
             C.fmt(s["delivered_evidence_in_complete_units"])))
+    lines.append("")
+    lines += ["", "| budget | scope | harness tokens | docling at the same tokens: recall / all-evidence | harness minus it: recall [95% CI] | all-evidence [95% CI] | keyword query (no LLM): recall / all-evidence / states |",
+              "|---|---|---|---|---|---|---|"]
+    for key, s in summ.items():
+        b, scope = key.split("|")
+        m, pm, pa, k = s["docling_matched"], s["paired_recall_matched_tokens"], s["paired_all_evidence_matched_tokens"], s["keyword_query"]
+        lines.append("| %s | %s | %s | %s / %s | %s | %s | %s / %s / %s |" % (
+            b, scope, C.fmt(s["harness"]["mean_tokens"], 0), C.fmt(m["evidence_recall"][0]), C.fmt(m["all_evidence"][0]),
+            C.ci(pm["diff"], pm["lo"], pm["hi"]) if pm else "–", C.ci(pa["diff"], pa["lo"], pa["hi"]) if pa else "–",
+            C.fmt(k["evidence_recall"][0]), C.fmt(k["all_evidence"][0]), json.dumps(k["states"])))
     lines.append("")
     for key, s in summ.items():
         lines.append("- %s states: %s; by delivery: %s; findable in parse (harness/docling): %s / %s" % (

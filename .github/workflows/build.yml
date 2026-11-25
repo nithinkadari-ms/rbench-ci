@@ -226,6 +226,34 @@ jobs:
           done
           exit $failed
 
+      - name: Third-party notices
+        if: success() || failure()
+        run: |
+          set -e
+          args=""
+          for spec in wordcraft:wordcraft-cli deckcraft:deckcraft-cli; do
+            name="${spec%%:*}"; package="${spec##*:}"
+            args="$args --cargo-package $RUNNER_TEMP/src-$name/Cargo.toml $package"
+          done
+          python3 -I scripts/gen_notices.py --out notices/THIRD_PARTY_NOTICES $args | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt artifact third-party-notices
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "notices/THIRD_PARTY_NOTICES" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "notices/THIRD_PARTY_NOTICES" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/third-party-notices.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: third-party-notices
+          path: ${{ runner.temp }}/third-party-notices.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Python bindings
         if: success() || failure()
         env:

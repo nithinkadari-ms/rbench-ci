@@ -174,8 +174,119 @@ def findable_pages(pages, page_texts):
 
 # ------------------------------------------------------------------------- one chat
 
+QW = re.compile(r"^query words: shown units hold (\d+) of the (\d+) found in the files \(weighted ([0-9.]+), best unit ([0-9.]+)\)", re.M)
+
+
+def features(text):
+    """Signals the harness prints (for tuning its result states offline)."""
+    out = {}
+    m = QW.search(text)
+    if m:
+        out.update(qw_held=int(m.group(1)), qw_words=int(m.group(2)), qw_weight=float(m.group(3)), qw_best=float(m.group(4)))
+    c = re.findall(r"^confidence: (.*)$", text, re.M)
+    if c:
+        out["confidence"] = c[-1][:200]
+    t = re.search(r"^terms with no match: (.*)$", text, re.M)
+    out["absent_terms"] = t.group(1).count('"') // 2 if t else 0
+    out["fill_items"] = len(re.findall(r" · lower-ranked match", text))
+    lr = re.search(r"^lower-ranked matches not shown \((\d+)\)", text, re.M)
+    out["lower_ranked"] = int(lr.group(1)) if lr else 0
+    sk = re.search(r"^not shown \(search budget\): (.*)$", text, re.M)
+    out["skipped"] = len(re.findall(ID, sk.group(1))) if sk else 0
+    return out
+
+
+def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, collect_debug):
+    args = dict(query=g["question"])
+    if doc_filter:
+        args["files"] = ["F%d" % numbers[doc_filter[0]]]
+    tools.req(dict(op="reset"))
+    res = tools.call("search", args)
+    if not res.get("ok"):
+        return dict(ok=False, error=str(res.get("error"))[:200])
+    po = parse_output(res["text"])
+    shown = C.Shown(res["text"])
+    th = [shown.contains(t) for t in texts]
+    ph = page_hits(shown, pages, ptexts["harness"])
+    item_shown = [(i, C.Shown(body)) for i, body in po["items"]]
+    in_complete = []
+    for t, hit in zip(texts, th):
+        if hit:
+            owners = [i for i, s in item_shown if s.contains(t)]
+            in_complete.append(any(po["complete"].get(i) for i in owners) if owners else False)
+    h = dict(ok=True, state=po["state"], reason=po["reason"], tokens=res["tokens"], ms=res.get("ms"), text_hits=th, page_hits=ph,
+             items=len(po["items"]), complete_items=sum(1 for v in po["complete"].values() if v),
+             evidence_in_complete=in_complete, features=features(res["text"]))
+    # false-complete check on complete items (default budget only)
+    if budget == BUDGETS[0]:
+        fc, checked = 0, 0
+        bodies = dict(po["items"])
+        for iid, isc in list(po["complete"].items())[:5]:
+            if not isc or iid not in bodies or not re.match(r"^F\d+\.", iid):
+                continue
+            rr = tools.call("read_section", dict(id=iid, again=True))
+            if not rr.get("ok"):
+                continue
+            full = "\n".join(drop_first(b) for _, b in parse_output(rr["text"])["items"]) or rr["text"]
+            ft = C.tokens(full)
+            if len(ft) > 4000 or not ft:
+                continue
+            checked += 1
+            cover = 1.0 if C.Shown(bodies[iid]).contains(full, 0.9) else 0.0
+            if cover < 0.9:
+                fc += 1
+                if collect_debug and len(debug_fc) < 15:
+                    debug_fc.append(dict(id=iid, shown=bodies[iid][:3000], read=rr["text"][:3000], cover=round(cover, 3)))
+        h["complete_checked"] = checked
+        h["false_complete"] = fc
+    # agent follow-ups (no LLM): read named gaps, or scan when nothing was found
+    agent_text, agent_tokens, calls = res["text"], res["tokens"], 1
+    if po["state"] == "partial_with_missing_items":
+        for iid in list(dict.fromkeys(po["unread"]))[:3]:
+            rr = tools.call("read_section", dict(id=iid))
+            calls += 1
+            if rr.get("ok"):
+                agent_text += "\n" + rr["text"]
+                agent_tokens += rr["tokens"]
+    elif po["state"] == "insufficient_evidence":
+        kw = keywords(g["question"])
+        if kw:
+            sargs = dict(any=kw, operation="list")
+            if doc_filter:
+                sargs["files"] = ["F%d" % numbers[doc_filter[0]]]
+            rr = tools.call("scan", sargs)
+            calls += 1
+            if rr.get("ok"):
+                agent_text += "\n" + rr["text"]
+                agent_tokens += rr["tokens"]
+                h["scan_state"] = parse_output(rr["text"])["state"]
+    # the same search with the question reduced to its content words (no LLM)
+    kw = keywords(g["question"], 8)
+    if budget == BUDGETS[0] and kw:
+        kargs = dict(args, query=" ".join(kw))
+        tools.req(dict(op="reset"))
+        kr = tools.call("search", kargs)
+        if kr.get("ok"):
+            ks = C.Shown(kr["text"])
+            h["keywords"] = dict(state=parse_output(kr["text"])["state"], tokens=kr["tokens"],
+                                 text_hits=[ks.contains(t) for t in texts], page_hits=page_hits(ks, pages, ptexts["harness"]))
+        tools.req(dict(op="reset"))
+    if collect_debug and budget == BUDGETS[0] and len(debug) < 8:
+        debug.append(dict(qid=g["qid"], search=res["text"][:40000], text_hits=th, page_hits=ph))
+    ashown = C.Shown(agent_text) if calls > 1 else shown
+    h["agent"] = dict(calls=calls, tokens=agent_tokens, text_hits=[ashown.contains(t) for t in texts],
+                      page_hits=page_hits(ashown, pages, ptexts["harness"]))
+    return h
+
+
+def split_of(set_name, chat, g):
+    """Fixed hash split: 30% of documents are the dev split (ViDoRe: of questions; its chats are shared corpora)."""
+    key = g["qid"] if set_name == "vidore" or len(chat["docs"]) != 1 else chat["docs"][0]
+    return "dev" if int(C.h(set_name + ":" + key), 16) % 10 < 3 else "held"
+
+
 def run_chat(job):
-    set_name, chat, parsed_dir, binary = job
+    set_name, chat, parsed_dir, binary, variants = job
     import tiktoken
     enc = tiktoken.get_encoding("o200k_base")
     docs_ok = {s: all(os.path.exists(os.path.join(parsed_dir, s, d + ".json")) for d in chat["docs"]) for s in ("harness", "docling")}
@@ -189,7 +300,6 @@ def run_chat(job):
     numbers = {d: i + 1 for i, d in enumerate(chat["docs"])}
     out = []
     debug, debug_fc = [], []
-    # baseline index
     base = None
     if "docling" in views:
         chunks = []
@@ -202,103 +312,14 @@ def run_chat(job):
     tools = Tools(binary) if "harness" in views else None
     try:
         for budget in BUDGETS:
-            if tools:
-                r = tools.req(dict(op="open", budget=budget, files=[dict(path=os.path.join(parsed_dir, "harness", d + ".json"), name=d + ".pdf") for d in chat["docs"]]))
-                opened = r.get("ok")
+            common = []
             for g in chat["questions"]:
                 texts, pages = evidence_of(set_name, g)
                 rec = dict(set=set_name, qid=g["qid"], budget=budget, kind=g.get("kind"), unanswerable=bool(g.get("unanswerable")),
                            n_text=len(texts), n_pages=len(pages), chat_docs=len(chat["docs"]), chat_tokens=tokens_total,
-                           full_context=tokens_total is not None and tokens_total <= FULL_CONTEXT)
+                           full_context=tokens_total is not None and tokens_total <= FULL_CONTEXT, split=split_of(set_name, chat, g))
                 doc_filter = [g["doc"]] if g.get("doc") else None
-                # ---- harness
-                if tools and opened:
-                    tools.req(dict(op="reset"))
-                    args = dict(query=g["question"])
-                    if doc_filter:
-                        args["files"] = ["F%d" % numbers[doc_filter[0]]]
-                    res = tools.call("search", args)
-                    if res.get("ok"):
-                        po = parse_output(res["text"])
-                        shown = C.Shown(res["text"])
-                        th = [shown.contains(t) for t in texts]
-                        ph = page_hits(shown, pages, ptexts["harness"])
-                        item_shown = [(i, C.Shown(body)) for i, body in po["items"]]
-                        in_complete = []
-                        for t, hit in zip(texts, th):
-                            if hit:
-                                owners = [i for i, s in item_shown if s.contains(t)]
-                                in_complete.append(any(po["complete"].get(i) for i in owners) if owners else False)
-                        h = dict(ok=True, state=po["state"], reason=po["reason"], tokens=res["tokens"], ms=res.get("ms"), text_hits=th, page_hits=ph,
-                                 items=len(po["items"]), complete_items=sum(1 for v in po["complete"].values() if v),
-                                 evidence_in_complete=in_complete)
-                        # false-complete check on complete items (default budget only)
-                        if budget == BUDGETS[0]:
-                            fc, checked = 0, 0
-                            bodies = dict(po["items"])
-                            for iid, isc in list(po["complete"].items())[:5]:
-                                if not isc or iid not in bodies or not re.match(r"^F\d+\.", iid):
-                                    continue
-                                rr = tools.call("read_section", dict(id=iid, again=True))
-                                if not rr.get("ok"):
-                                    continue
-                                full = "\n".join(drop_first(b) for _, b in parse_output(rr["text"])["items"]) or rr["text"]
-                                ft = C.tokens(full)
-                                if len(ft) > 4000 or not ft:
-                                    continue
-                                checked += 1
-                                cover = 1.0 if C.Shown(bodies[iid]).contains(full, 0.9) else 0.0
-                                if cover < 0.9:
-                                    fc += 1
-                                    if len(debug_fc) < 15:
-                                        debug_fc.append(dict(id=iid, shown=bodies[iid][:3000], read=rr["text"][:3000], cover=round(cover, 3)))
-                            h["complete_checked"] = checked
-                            h["false_complete"] = fc
-                        # agent follow-ups (no LLM): read named gaps, or scan when nothing was found
-                        agent_text, agent_tokens, calls = res["text"], res["tokens"], 1
-                        if po["state"] == "partial_with_missing_items":
-                            for iid in list(dict.fromkeys(po["unread"]))[:3]:
-                                rr = tools.call("read_section", dict(id=iid))
-                                calls += 1
-                                if rr.get("ok"):
-                                    agent_text += "\n" + rr["text"]
-                                    agent_tokens += rr["tokens"]
-                        elif po["state"] == "insufficient_evidence":
-                            kw = keywords(g["question"])
-                            if kw:
-                                sargs = dict(any=kw, operation="list")
-                                if doc_filter:
-                                    sargs["files"] = ["F%d" % numbers[doc_filter[0]]]
-                                rr = tools.call("scan", sargs)
-                                calls += 1
-                                if rr.get("ok"):
-                                    agent_text += "\n" + rr["text"]
-                                    agent_tokens += rr["tokens"]
-                                    h["scan_state"] = parse_output(rr["text"])["state"]
-                        # the same search with the question reduced to its content words (no LLM)
-                        kw = keywords(g["question"], 8)
-                        if budget == BUDGETS[0] and kw:
-                            kargs = dict(args, query=" ".join(kw))
-                            tools.req(dict(op="reset"))
-                            kr = tools.call("search", kargs)
-                            if kr.get("ok"):
-                                ks = C.Shown(kr["text"])
-                                h["keywords"] = dict(state=parse_output(kr["text"])["state"], tokens=kr["tokens"],
-                                                     text_hits=[ks.contains(t) for t in texts], page_hits=page_hits(ks, pages, ptexts["harness"]))
-                            tools.req(dict(op="reset"))
-                        if budget == BUDGETS[0] and len(debug) < 8:
-                            debug.append(dict(qid=g["qid"], search=res["text"][:40000], text_hits=th, page_hits=ph))
-                        ashown = C.Shown(agent_text) if calls > 1 else shown
-                        h["agent"] = dict(calls=calls, tokens=agent_tokens, text_hits=[ashown.contains(t) for t in texts],
-                                          page_hits=page_hits(ashown, pages, ptexts["harness"]))
-                    else:
-                        h = dict(ok=False, error=str(res.get("error"))[:200])
-                    rec["harness"] = h
-                    if "harness" in fulltext:
-                        d0 = doc_filter[0] if doc_filter else None
-                        rec["harness_findable_text"] = [any(fulltext["harness"][d].contains(t) for d in ([d0] if d0 else chat["docs"])) for t in texts]
-                        rec["harness_findable_pages"] = findable_pages(pages, ptexts["harness"])
-                # ---- docling baseline
+                order = None
                 if base:
                     chunks, bm = base
                     order = bm.rank(g["question"])
@@ -308,16 +329,35 @@ def run_chat(job):
                     shown = C.Shown(text)
                     rec["docling"] = dict(ok=True, tokens=used, text_hits=[shown.contains(t) for t in texts],
                                           page_hits=page_hits(shown, pages, ptexts["docling"]))
-                    ht = (rec.get("harness") or {}).get("tokens")
-                    if ht:
-                        mtext, mused = pack(chunks, order, ht, enc)
-                        ms = C.Shown(mtext)
-                        rec["docling_matched"] = dict(ok=True, tokens=mused, text_hits=[ms.contains(t) for t in texts],
-                                                      page_hits=page_hits(ms, pages, ptexts["docling"]))
                     d0 = doc_filter[0] if doc_filter else None
                     rec["docling_findable_text"] = [any(fulltext["docling"][d].contains(t) for d in ([d0] if d0 else chat["docs"])) for t in texts]
                     rec["docling_findable_pages"] = findable_pages(pages, ptexts["docling"])
-                out.append(rec)
+                if "harness" in fulltext:
+                    d0 = doc_filter[0] if doc_filter else None
+                    rec["harness_findable_text"] = [any(fulltext["harness"][d].contains(t) for d in ([d0] if d0 else chat["docs"])) for t in texts]
+                    rec["harness_findable_pages"] = findable_pages(pages, ptexts["harness"])
+                common.append((g, texts, pages, doc_filter, order, rec))
+            for vi, variant in enumerate(variants):
+                opened = False
+                if tools:
+                    files = [dict(path=os.path.join(parsed_dir, "harness", d + ".json"), name=d + ".pdf") for d in chat["docs"]]
+                    r = tools.req(dict(variant.get("open", {}), op="open", budget=budget, files=files))
+                    opened = r.get("ok")
+                    if not opened:
+                        C.log("open failed", variant["name"], str(r.get("error"))[:200])
+                for g, texts, pages, doc_filter, order, base_rec in common:
+                    rec = dict(base_rec, variant=variant["name"])
+                    if tools and opened:
+                        h = harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, vi == 0)
+                        rec["harness"] = h
+                        ht = h.get("tokens") if h.get("ok") else None
+                        if ht and base:
+                            chunks, _ = base
+                            mtext, mused = pack(chunks, order, ht, enc)
+                            ms = C.Shown(mtext)
+                            rec["docling_matched"] = dict(ok=True, tokens=mused, text_hits=[ms.contains(t) for t in texts],
+                                                          page_hits=page_hits(ms, pages, ptexts["docling"]))
+                    out.append(rec)
     finally:
         if tools:
             tools.close()
@@ -445,52 +485,55 @@ def summarize(set_name, rows):
     return res
 
 
+def rate(cross, bucket, state):
+    total = sum(v for k, v in cross.items() if k.startswith(bucket + "|"))
+    return (cross.get(bucket + "|" + state, 0) / total) if total else None
+
+
 def main():
     set_name, parsed_dir, binary, out_dir = sys.argv[1:5]
     workers = int(sys.argv[5]) if len(sys.argv) > 5 else 3
+    variants = json.loads(os.environ.get("E2E_RETR_VARIANTS") or "[]") or [dict(name="default", open={})]
     os.makedirs(out_dir, exist_ok=True)
     gold = C.jsonl(os.path.join(C.set_dir(set_name), "gold.jsonl"))
     manifest = C.jsonl(os.path.join(C.set_dir(set_name), "manifest.jsonl"))
     chats = chats_for(set_name, gold, manifest)
-    C.log("retrieval", set_name, "chats", len(chats), "questions", sum(len(c["questions"]) for c in chats))
+    C.log("retrieval", set_name, "chats", len(chats), "questions", sum(len(c["questions"]) for c in chats), "variants", [v["name"] for v in variants])
     rows = []
-    jobs = [(set_name, c, parsed_dir, binary) for c in chats]
+    jobs = [(set_name, c, parsed_dir, binary, variants) for c in chats]
     with ProcessPoolExecutor(workers) as ex:
         for i, rs in enumerate(ex.map(run_chat, jobs)):
             rows += rs
             if (i + 1) % 25 == 0:
                 C.log("chats done", i + 1, "/", len(chats))
     C.write_jsonl(os.path.join(out_dir, set_name + "-questions.jsonl"), rows)
-    summ = summarize(set_name, rows)
+    summ = {}
+    for v in variants:
+        summ[v["name"]] = {}
+        for split in ("all", "dev", "held"):
+            sub = [r for r in rows if r.get("variant") == v["name"] and (split == "all" or r.get("split") == split)]
+            summ[v["name"]][split] = summarize(set_name, sub)
     C.dump(summ, os.path.join(out_dir, set_name + "-summary.json"))
     lines = ["### Retrieval: %s" % set_name, "",
-             "| budget | scope | questions | harness evidence recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | diff [95% CI] | harness + follow-ups recall / all-evidence / tokens | false-complete | evidence in complete units |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    for key, s in summ.items():
-        b, scope = key.split("|")
-        h, d, a = s["harness"], s["docling"], s["agent"]
-        pr, pa = s["paired_recall"], s["paired_all_evidence"]
-        lines.append("| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s / %s / %s | %s | %s |" % (
-            b, scope, s["questions"], C.ci(*h["evidence_recall"]), C.ci(*d["evidence_recall"]),
-            C.ci(pr["diff"], pr["lo"], pr["hi"]) if pr else "–", C.ci(*h["all_evidence"]), C.ci(*d["all_evidence"]),
-            C.ci(pa["diff"], pa["lo"], pa["hi"]) if pa else "–", C.fmt(a["evidence_recall"][0]), C.fmt(a["all_evidence"][0]),
-            C.fmt(a["mean_tokens"], 0), "%s/%s" % (s["false_complete"]["false"], s["false_complete"]["items_checked"]),
-            C.fmt(s["delivered_evidence_in_complete_units"])))
+             "| variant | split | budget | questions | harness recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | harness tokens | diff at harness tokens [95% CI] | answered: all / none delivered | insufficient: all / none delivered / unanswerable | states |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for v in variants:
+        for split in ("all", "dev", "held"):
+            for key, s in summ[v["name"]][split].items():
+                b, scope = key.split("|")
+                if scope != "all":
+                    continue
+                h, d = s["harness"], s["docling"]
+                pr, pm = s["paired_recall"], s["paired_recall_matched_tokens"]
+                cross = s["state_by_delivery"]
+                lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s / %s / %s | %s |" % (
+                    v["name"], split, b, s["questions"], C.fmt(h["evidence_recall"][0]), C.fmt(d["evidence_recall"][0]),
+                    C.ci(pr["diff"], pr["lo"], pr["hi"]) if pr else "–", C.fmt(h["all_evidence"][0]), C.fmt(d["all_evidence"][0]),
+                    C.fmt(h["mean_tokens"], 0), C.ci(pm["diff"], pm["lo"], pm["hi"]) if pm else "–",
+                    C.fmt(rate(cross, "all_delivered", "answered_with_support")), C.fmt(rate(cross, "none_delivered", "answered_with_support")),
+                    C.fmt(rate(cross, "all_delivered", "insufficient_evidence")), C.fmt(rate(cross, "none_delivered", "insufficient_evidence")),
+                    C.fmt(rate(cross, "unanswerable", "insufficient_evidence")), json.dumps(s["states"])))
     lines.append("")
-    lines += ["", "| budget | scope | harness tokens | docling at the same tokens: recall / all-evidence | harness minus it: recall [95% CI] | all-evidence [95% CI] | keyword query (no LLM): recall / all-evidence / states |",
-              "|---|---|---|---|---|---|---|"]
-    for key, s in summ.items():
-        b, scope = key.split("|")
-        m, pm, pa, k = s["docling_matched"], s["paired_recall_matched_tokens"], s["paired_all_evidence_matched_tokens"], s["keyword_query"]
-        lines.append("| %s | %s | %s | %s / %s | %s | %s | %s / %s / %s |" % (
-            b, scope, C.fmt(s["harness"]["mean_tokens"], 0), C.fmt(m["evidence_recall"][0]), C.fmt(m["all_evidence"][0]),
-            C.ci(pm["diff"], pm["lo"], pm["hi"]) if pm else "–", C.ci(pa["diff"], pa["lo"], pa["hi"]) if pa else "–",
-            C.fmt(k["evidence_recall"][0]), C.fmt(k["all_evidence"][0]), json.dumps(k["states"])))
-    lines.append("")
-    for key, s in summ.items():
-        lines.append("- %s states: %s; by delivery: %s; findable in parse (harness/docling): %s / %s" % (
-            key, json.dumps(s["states"]), json.dumps(s["state_by_delivery"]), C.fmt(s["harness_evidence_findable_in_parse"]),
-            C.fmt(s["docling_evidence_findable_in_parse"])))
     C.summary_out("\n".join(lines))
 
 

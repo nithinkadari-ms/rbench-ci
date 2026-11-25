@@ -34,6 +34,16 @@ on:
         required: false
         default: ""
         type: string
+      rebuild:
+        description: "With parse_run: build the binary from ref and use it for the retrieval evaluations"
+        required: false
+        default: false
+        type: boolean
+      retr_variants:
+        description: "Retrieval variants as JSON [{name, open:{rerank, retrieval:{...}}}] (empty = default)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -94,7 +104,7 @@ jobs:
 
   build:
     needs: plan
-    if: inputs.parse_run == ''
+    if: inputs.parse_run == '' || inputs.rebuild
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
@@ -243,8 +253,8 @@ jobs:
           retention-days: 7
 
   eval:
-    needs: [plan, parse]
-    if: ${{ !cancelled() && inputs.only_shards == '' }}
+    needs: [plan, build, parse]
+    if: ${{ !cancelled() && inputs.only_shards == '' && needs.build.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 340
     strategy:
@@ -318,6 +328,9 @@ jobs:
           set -e
           mkdir -p "$RUNNER_TEMP/dl" /home/runner/parsed "$E2E_OUT"
           if [ "${{ matrix.name }}" = "robust" ]; then pat="runs-*"; else pat=""; fi
+          if [ "${{ startsWith(matrix.name, 'retr-') }}" = "true" ] && [ "${{ inputs.rebuild }}" = "true" ]; then
+            gh run download "${{ github.run_id }}" -R "${{ github.repository }}" -n e2e-bin -D "$RUNNER_TEMP/dl/bin"
+          fi
           for r in $RUN; do
             for s in ${{ matrix.sets }}; do
               gh run download "$r" -R "${{ github.repository }}" -p "parse-$s-*" -D "$RUNNER_TEMP/dl/$r" || echo "no parse artifacts for $s in $r"
@@ -336,6 +349,8 @@ jobs:
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
           echo "harness $(ls /home/runner/parsed/harness 2>/dev/null | wc -l) docling $(ls /home/runner/parsed/docling 2>/dev/null | wc -l) runs $(ls /home/runner/parsed/runs-*.jsonl 2>/dev/null | wc -l)"
       - name: Evaluate
+        env:
+          E2E_RETR_VARIANTS: ${{ inputs.retr_variants }}
         run: |
           set -e
           name="${{ matrix.name }}"

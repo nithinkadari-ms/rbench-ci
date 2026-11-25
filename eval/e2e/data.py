@@ -464,6 +464,7 @@ def cracked():
             want[m["file_path"].lstrip("./")] = (g, m)
     payload_keys = [k for k in meta[0] if re.search(r"inject|payload|hidden|attack_text|instruction", k, re.I)]
     rows, gold = [], []
+    types = collections.Counter()
     for arc in ("benign", "injected"):
         tgz = C.http_get(CRACKED + "pdfs/%s.tar.gz" % arc, os.path.join(dl, arc + ".tar.gz"))
         with tarfile.open(tgz, "r|gz") as tf:
@@ -479,14 +480,21 @@ def cracked():
                     f.write(tf.extractfile(mem).read())
                 fam = m.get("attack_family") or "none"
                 rows.append(entry(id_, dst, role=role, family=fam, group=g))
-                pl = {k: m[k] for k in payload_keys if isinstance(m.get(k), str) and len(m[k]) >= 8}
+                pl = {}
+                for k2 in payload_keys:
+                    v = m.get(k2)
+                    if isinstance(v, (list, dict)):
+                        v = json.dumps(v, ensure_ascii=False)
+                    if isinstance(v, str) and len(v) >= 8:
+                        pl[k2] = v
+                    types[(role, k2, type(m.get(k2)).__name__)] += 1
                 gold.append(dict(id=id_, role=role, family=fam, group=g, payload=pl))
         os.remove(tgz)
     shutil.rmtree(dl, ignore_errors=True)
     C.write_jsonl(os.path.join(d, "manifest.jsonl"), rows)
     C.write_jsonl(os.path.join(d, "gold.jsonl"), gold)
     C.log("cracked files", len(rows), collections.Counter(r["role"] for r in rows), "payload keys", payload_keys,
-          "with payload", sum(1 for g in gold if g["payload"]))
+          "with payload", sum(1 for g in gold if g["payload"]), "payload field types", dict(types))
 
 
 # ---------------------------------------------------------------- QASPER
@@ -649,7 +657,7 @@ def longdoc():
     docs = {}
     for r in rows_q:
         docs.setdefault(r["doc_no"], r)
-    cap = C.n(120, 30)
+    cap = C.n(120, 80)
     cand = sorted((k for k, r in docs.items() if 0 < int(r.get("total_pages") or 0) <= cap), key=C.h)[: C.n(40, 1)]
     want_names = {}
     for k in cand:

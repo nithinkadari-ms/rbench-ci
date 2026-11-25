@@ -18,6 +18,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C
 
 SYSTEMS = ("harness", "docling")
+# Both systems get the same resident-memory cap (the harness's own worker cap is 4096 MiB, with one
+# retry on a fresh worker); a file over it is recorded as memory_cap instead of taking the runner down.
+MEM_CAP_MB = int(os.environ.get("E2E_MEM_CAP_MB", "6144"))
+
+
+def rss_mb(pid):
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0
 
 
 def shard_items(rows, k, n):
@@ -85,12 +99,20 @@ class Proc:
             self.stop()
             return dict(status="crash", detail="stdin closed")
         t0 = time.time()
+        peak = 0
         while True:
             left = watchdog - (time.time() - t0)
-            msg = self.get(max(1, left))
-            if msg == "TIMEOUT":
+            if left <= 0:
                 self.stop()
-                return dict(status="timeout", seconds=round(time.time() - t0, 1))
+                return dict(status="timeout", seconds=round(time.time() - t0, 1), peak_rss_mb=peak)
+            msg = self.get(min(0.1, max(0.01, left)))
+            if msg == "TIMEOUT":
+                rss = rss_mb(self.p.pid) if self.p else 0
+                peak = max(peak, rss)
+                if rss > MEM_CAP_MB:
+                    self.stop()
+                    return dict(status="memory_cap", seconds=round(time.time() - t0, 1), peak_rss_mb=rss)
+                continue
             if msg is None:
                 code = self.p.poll() if self.p else None
                 self.stop()
@@ -115,6 +137,7 @@ def main():
     with open(os.path.join(outdir, "runs.jsonl"), "a", encoding="utf-8") as out:
         for i, item in enumerate(items):
             over = time.time() - t0 > budget
+            C.log("file", i + 1, "pages", item.get("pages"), "format", item.get("format"))
             for system in SYSTEMS:
                 if over:
                     rec = dict(status="not_run")

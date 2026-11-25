@@ -25,7 +25,12 @@ on:
         default: "v1"
         type: string
       parse_run:
-        description: "Reuse the binary and parse artifacts of this earlier run (only the evaluations run)"
+        description: "Reuse the binary and parse artifacts of these earlier runs, space-separated (only the evaluations run)"
+        required: false
+        default: ""
+        type: string
+      only_shards:
+        description: "Parse only these shards, e.g. odb:1,odb:4 (empty = all)"
         required: false
         default: ""
         type: string
@@ -56,6 +61,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           REUSE: ${{ inputs.parse_run }}
           RUN: ${{ github.run_id }}
+          ONLY: ${{ inputs.only_shards }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os
@@ -63,6 +69,9 @@ jobs:
           sets = [s.strip() for s in os.environ["SETS"].split(",") if s.strip() in full]
           shards = [dict(set=s, shard=k, n=(full[s] if os.environ["MODE"] == "full" else 1)) for s in sets
                     for k in range(full[s] if os.environ["MODE"] == "full" else 1)]
+          only = {x.strip() for x in os.environ.get("ONLY", "").split(",") if x.strip()}
+          if only:
+              shards = [x for x in shards if "%s:%d" % (x["set"], x["shard"]) in only]
           evals = []
           if "odb" in sets:
               evals += [dict(name="odb-%s-%s" % (a, s), sets="odb") for a in ("img", "pdf") for s in ("harness", "docling")]
@@ -309,14 +318,16 @@ jobs:
           set -e
           mkdir -p "$RUNNER_TEMP/dl" /home/runner/parsed "$E2E_OUT"
           if [ "${{ matrix.name }}" = "robust" ]; then pat="runs-*"; else pat=""; fi
-          for s in ${{ matrix.sets }}; do
-            gh run download "$RUN" -R "${{ github.repository }}" -p "parse-$s-*" -D "$RUNNER_TEMP/dl" || echo "no parse artifacts for $s"
+          for r in $RUN; do
+            for s in ${{ matrix.sets }}; do
+              gh run download "$r" -R "${{ github.repository }}" -p "parse-$s-*" -D "$RUNNER_TEMP/dl/$r" || echo "no parse artifacts for $s in $r"
+            done
+            if [ -n "$pat" ]; then gh run download "$r" -R "${{ github.repository }}" -p "$pat" -D "$RUNNER_TEMP/dl/$r" || true; fi
+            if [ "${{ startsWith(matrix.name, 'retr-') }}" = "true" ] && [ ! -d "$RUNNER_TEMP/dl/bin" ]; then
+              gh run download "$r" -R "${{ github.repository }}" -n e2e-bin -D "$RUNNER_TEMP/dl/bin" || true
+            fi
           done
-          if [ -n "$pat" ]; then gh run download "$RUN" -R "${{ github.repository }}" -p "$pat" -D "$RUNNER_TEMP/dl" || true; fi
-          if [ "${{ startsWith(matrix.name, 'retr-') }}" = "true" ]; then
-            gh run download "$RUN" -R "${{ github.repository }}" -n e2e-bin -D "$RUNNER_TEMP/dl"
-          fi
-          for f in $(find "$RUNNER_TEMP/dl" -name '*.tgz.enc'); do
+          for f in $(for r in $RUN; do find "$RUNNER_TEMP/dl/$r" -name '*.tgz.enc' 2>/dev/null; done) $(find "$RUNNER_TEMP/dl/bin" -name '*.tgz.enc' 2>/dev/null); do
             case "$(basename "$f")" in
               e2e-bin*) openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$RUNNER_TEMP" ;;
               *) openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C /home/runner/parsed ;;

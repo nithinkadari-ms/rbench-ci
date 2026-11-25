@@ -244,7 +244,7 @@ jobs:
 
   eval:
     needs: [plan, parse]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.only_shards == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 340
     strategy:
@@ -376,7 +376,7 @@ jobs:
 
   report:
     needs: [plan, eval]
-    if: ${{ !cancelled() && contains(inputs.sets, 'odb') }}
+    if: ${{ !cancelled() && contains(inputs.sets, 'odb') && inputs.only_shards == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

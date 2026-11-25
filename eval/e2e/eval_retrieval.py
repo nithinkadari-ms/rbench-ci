@@ -286,8 +286,8 @@ def run_chat(job):
                                 h["keywords"] = dict(state=parse_output(kr["text"])["state"], tokens=kr["tokens"],
                                                      text_hits=[ks.contains(t) for t in texts], page_hits=page_hits(ks, pages, ptexts["harness"]))
                             tools.req(dict(op="reset"))
-                        if budget == BUDGETS[0] and len(debug) < 12:
-                            debug.append(dict(qid=g["qid"], search=res["text"][:12000], text_hits=th, page_hits=ph))
+                        if budget == BUDGETS[0] and len(debug) < 8:
+                            debug.append(dict(qid=g["qid"], search=res["text"][:40000], text_hits=th, page_hits=ph))
                         ashown = C.Shown(agent_text) if calls > 1 else shown
                         h["agent"] = dict(calls=calls, tokens=agent_tokens, text_hits=[ashown.contains(t) for t in texts],
                                           page_hits=page_hits(ashown, pages, ptexts["harness"]))

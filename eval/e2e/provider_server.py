@@ -63,17 +63,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(n).decode("utf-8"))
-            with LOCK:
-                if self.path.endswith("/v2/embed"):
+            if self.path.endswith("/v2/embed"):
+                with LOCK:
                     vecs = embed(req.get("texts") or [], req.get("input_type") == "search_query")
-                    self.reply(200, {"id": "local", "embeddings": {"float": vecs}, "texts": req.get("texts") or []})
-                elif self.path.endswith("/v2/rerank"):
-                    docs = req.get("documents") or []
-                    scores = rerank(req.get("query") or "", docs) if docs else []
-                    results = sorted(({"index": i, "relevance_score": s} for i, s in enumerate(scores)), key=lambda r: -r["relevance_score"])
-                    self.reply(200, {"id": "local", "results": results})
-                else:
-                    self.reply(404, {"message": "unknown path"})
+                self.reply(200, {"id": "local", "embeddings": {"float": vecs}, "texts": req.get("texts") or []})
+            elif self.path.endswith("/v2/rerank"):
+                docs = req.get("documents") or []
+                scores = rerank(req.get("query") or "", docs) if docs else []
+                results = sorted(({"index": i, "relevance_score": s} for i, s in enumerate(scores)), key=lambda r: -r["relevance_score"])
+                self.reply(200, {"id": "local", "results": results})
+            else:
+                self.reply(404, {"message": "unknown path"})
         except Exception as e:  # report, never crash the server
             self.reply(500, {"message": str(e)[:300]})
 

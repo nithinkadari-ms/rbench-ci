@@ -55,6 +55,12 @@ jobs:
           ssh-key: ${{ secrets.SRC_KEY }}
           persist-credentials: false
 
+      - name: Runner CPU
+        run: |
+          model=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')
+          isa=$(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -xE 'avx2|avx512f|avx512_vnni|avx_vnni|amx_int8' | sort -u | tr '\n' ' ')
+          echo "runner CPU: $model ($(nproc) threads; $isa)" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Toolchain
         run: |
           rustup toolchain install

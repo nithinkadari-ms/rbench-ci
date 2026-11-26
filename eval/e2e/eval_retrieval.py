@@ -360,7 +360,7 @@ def run_chat(job):
                 opened = False
                 lv = variant.get("llm") or {}
                 if tools:
-                    files = [dict(path=L.enrich(set_name, d, os.path.join(parsed_dir, "harness", d + ".json"), lv.get("summary"), lv.get("context"), enc),
+                    files = [dict(path=L.enrich(set_name, d, os.path.join(parsed_dir, "harness", d + ".json"), lv, enc),
                                   name=d + ".pdf") for d in chat["docs"]]
                     r = tools.req(dict(variant.get("open", {}), op="open", budget=budget, files=files))
                     opened = r.get("ok")

@@ -5,6 +5,8 @@ Methods measured with it (all cached on disk under E2E_LLM_CACHE, with call, tok
 - summary: dsRAG AutoContext-style document summary (one call per document), stored as the root's search context
 - context: Anthropic contextual retrieval (one call per passage: whole document + passage -> a situating
   sentence), stored as the passage node's search context; the prompt is Anthropic's published one
+- sections: dsRAG AutoContext section summaries (one call per section), on every passage of the section
+- questions: generated questions per passage (doc2query; one call per passage, passage only)
 - hyde: a hypothetical answer passage appended to the question (query side; one call per question)
 Search context is indexed by the harness (title / metadata fields) and never shown."""
 import hashlib
@@ -138,60 +140,122 @@ def doc_text(doc, enc, limit):
     return "\n".join(out)
 
 
-def enrich(set_name, doc_id, path, want_summary, want_context, enc):
+SECTION_PROMPT = """Here is a section titled "{title}" from the document "{doc}".
+
+{text}
+
+In one sentence, say what this section is about, naming the subjects, entities and figures it covers. Answer only with the sentence."""
+
+QUESTIONS_PROMPT = """Here is a passage from the document "{doc}".
+
+{text}
+
+Write three short questions that this passage answers, one per line. Answer only with the questions."""
+
+METHODS = ("summary", "context", "sections", "questions")
+
+
+def parents_of(doc):
+    return {c: n["id"] for n in doc["tree"]["nodes"] for c in (n.get("children") or [])}
+
+
+def nearest_section(nid, parents, nodes):
+    p = parents.get(nid)
+    while p is not None:
+        if (nodes.get(p) or {}).get("kind") == "section":
+            return p
+        p = parents.get(p)
+    return None
+
+
+def enrich(set_name, doc_id, path, methods, enc):
     """Writes (once) and returns the path of an enriched copy of the harness document with the requested
-    search context; the LLM outputs are cached per document."""
-    if not (want_summary or want_context):
+    search context (methods: summary, context, sections, questions); LLM outputs are cached per document."""
+    want = [m for m in METHODS if methods.get(m)]
+    if not want:
         return path
-    flags = ("s" if want_summary else "") + ("c" if want_context else "")
-    out_path = _path("enriched", set_name, "%s-%s.json" % (doc_id, flags), root=WORK)
+    out_path = _path("enriched", set_name, "%s-%s.json" % (doc_id, "".join(dict(summary="S", context="C", sections="T", questions="Q")[m] for m in want)), root=WORK)
     if os.path.exists(out_path):
         return out_path
     with open(path, encoding="utf-8") as f:
         doc = json.load(f)
     cache_path = _path("docs", set_name, doc_id + ".json")
-    cache = _load(cache_path) or dict(summary=None, contexts={}, stats={}, skipped=None)
+    cache = _load(cache_path) or {}
+    for key, default in (("summary", None), ("contexts", {}), ("sections", {}), ("questions", {}), ("stats", {}), ("skipped", None)):
+        cache.setdefault(key, default)
     nodes = {n["id"]: n for n in doc["tree"]["nodes"]}
-    if want_summary and cache.get("summary") is None:
-        title = (nodes.get(0, {}).get("text") or doc_id).strip()
+    title = (nodes.get(0, {}).get("text") or doc_id).strip()
+    targets = [n for n in body_nodes(doc) if n["kind"] in CONTEXT_KINDS and node_text(n, nodes)]
+
+    def clip(text, limit):
+        ids = enc.encode(text, disallowed_special=())
+        return enc.decode(ids[:limit]) if len(ids) > limit else text
+
+    if "summary" in want and cache.get("summary") is None:
         headings = [n["text"].strip() for n in body_nodes(doc) if n["kind"] == "section" and (n.get("text") or "").strip()][:40]
-        prompt = SUMMARY_PROMPT.format(title=title, headings="\n".join(headings) or "(none)", text=doc_text(doc, enc, 900))
-        st = cache.setdefault("stats", {}).setdefault("summary", {})
-        cache["summary"] = chat(prompt, 90, st)
+        prompt = SUMMARY_PROMPT.format(title=title, headings=chr(10).join(headings) or "(none)", text=doc_text(doc, enc, 900))
+        cache["summary"] = chat(prompt, 90, cache["stats"].setdefault("summary", {}))
         _save(cache_path, cache)
-    if want_context:
-        targets = [n for n in body_nodes(doc) if n["kind"] in CONTEXT_KINDS and node_text(n, nodes)]
+    if "context" in want:
         if len(targets) > MAX_CONTEXT_NODES:
             cache["skipped"] = "%d passages (over %d)" % (len(targets), MAX_CONTEXT_NODES)
         else:
             whole = doc_text(doc, enc, DOC_TOKENS)
-            st = cache.setdefault("stats", {}).setdefault("context", {})
+            st = cache["stats"].setdefault("context", {})
             for n in targets:
                 key = str(n["id"])
-                if key in cache["contexts"]:
-                    continue
-                chunk = node_text(n, nodes)
-                ids = enc.encode(chunk, disallowed_special=())
-                if len(ids) > 600:
-                    chunk = enc.decode(ids[:600])
-                cache["contexts"][key] = chat(CONTEXT_PROMPT.format(doc=whole, chunk=chunk), 70, st)
-                if len(cache["contexts"]) % 20 == 0:
-                    _save(cache_path, cache)
+                if key not in cache["contexts"]:
+                    cache["contexts"][key] = chat(CONTEXT_PROMPT.format(doc=whole, chunk=clip(node_text(n, nodes), 600)), 70, st)
+                    if len(cache["contexts"]) % 20 == 0:
+                        _save(cache_path, cache)
             _save(cache_path, cache)
-    ctx = []
-    if want_summary and cache.get("summary"):
-        ctx.append(dict(node=0, text=cache["summary"]))
-    if want_context:
-        for key, text in cache["contexts"].items():
-            if not text:
+    if "sections" in want:
+        st = cache["stats"].setdefault("sections", {})
+        for n in body_nodes(doc):
+            key = str(n["id"])
+            if n["kind"] != "section" or key in cache["sections"]:
                 continue
-            nid = int(key)
-            ctx.append(dict(node=nid, text=text))
-            n = nodes.get(nid) or {}
-            if n.get("kind") == "list":  # list items are leaves of their own
-                for c in n.get("children") or []:
-                    ctx.append(dict(node=c, text=text))
-    doc["search_context"] = ctx
+            text = node_text(n, nodes)
+            if not text.strip():
+                continue
+            cache["sections"][key] = chat(SECTION_PROMPT.format(title=(n.get("text") or "").strip(), doc=title, text=clip(text, 1500)), 60, st)
+        _save(cache_path, cache)
+    if "questions" in want:
+        if len(targets) > MAX_CONTEXT_NODES:
+            cache["skipped"] = "%d passages (over %d)" % (len(targets), MAX_CONTEXT_NODES)
+        else:
+            st = cache["stats"].setdefault("questions", {})
+            for n in targets:
+                key = str(n["id"])
+                if key not in cache["questions"]:
+                    cache["questions"][key] = chat(QUESTIONS_PROMPT.format(doc=title, text=clip(node_text(n, nodes), 600)), 80, st)
+                    if len(cache["questions"]) % 20 == 0:
+                        _save(cache_path, cache)
+            _save(cache_path, cache)
+    parts = {}
+
+    def add(nid, text):
+        if text:
+            parts.setdefault(nid, []).append(text)
+
+    if "summary" in want:
+        add(0, cache.get("summary"))
+    parents = parents_of(doc)
+    for n in body_nodes(doc):
+        if n["kind"] == "section":
+            continue
+        nid = n["id"]
+        if "sections" in want:
+            sec = nearest_section(nid, parents, nodes)
+            if sec is not None:
+                add(nid, cache["sections"].get(str(sec)))
+        for method, store in (("context", "contexts"), ("questions", "questions")):
+            if method in want:
+                text = cache[store].get(str(nid))
+                if text is None and parents.get(nid) is not None and (nodes.get(parents[nid]) or {}).get("kind") == "list":
+                    text = cache[store].get(str(parents[nid]))  # list items are leaves of their own
+                add(nid, text)
+    doc["search_context"] = [dict(node=k, text=" ".join(v)) for k, v in sorted(parts.items())]
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(doc, f)
     return out_path

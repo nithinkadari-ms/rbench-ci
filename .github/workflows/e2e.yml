@@ -376,6 +376,8 @@ jobs:
           E2E_RETR_VARIANTS: ${{ inputs.retr_variants }}
           E2E_RETR_OPTS: ${{ inputs.retr_opts }}
           E2E_RETR_SHARD: ${{ matrix.shard || '0/1' }}
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           set -e
           name="${{ matrix.name }}"
@@ -407,6 +409,17 @@ jobs:
                 fi
                 sha256sum /home/runner/llm/model.gguf
                 export E2E_LLM_URL=http://127.0.0.1:8978 E2E_LLM_CACHE="$E2E_OUT/llm-cache" E2E_LLM_WORK="$RUNNER_TEMP/llm-work"
+                # retr_opts.llm_seed: earlier runs whose cached LLM outputs (llm-cache in their eval artifacts) are reused
+                seeds=$(python -c 'import json,os; print(" ".join(str(x) for x in (json.loads(os.environ.get("E2E_RETR_OPTS") or "{}").get("llm_seed") or [])))')
+                for r in $seeds; do
+                  gh run download "$r" -R "${{ github.repository }}" -p "eval-retr-${{ matrix.sets }}*" -D "$RUNNER_TEMP/seed/$r" || true
+                  for f in $(find "$RUNNER_TEMP/seed/$r" -name '*.tgz.enc' 2>/dev/null); do
+                    rm -rf "$RUNNER_TEMP/seedx"; mkdir -p "$RUNNER_TEMP/seedx" "$E2E_LLM_CACHE"
+                    openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$RUNNER_TEMP/seedx" ./llm-cache 2>/dev/null || true
+                    if [ -d "$RUNNER_TEMP/seedx/llm-cache" ]; then cp -rn "$RUNNER_TEMP/seedx/llm-cache/." "$E2E_LLM_CACHE/"; fi
+                  done
+                done
+                echo "llm cache seeded: $(find "$E2E_LLM_CACHE" -name '*.json' 2>/dev/null | wc -l) files"
                 LD_LIBRARY_PATH="/home/runner/llm/bin:$LD_LIBRARY_PATH" /home/runner/llm/bin/llama-server -m /home/runner/llm/model.gguf -c 24576 -np 3 -t 4 --host 127.0.0.1 --port 8978 > "$RUNNER_TEMP/llama.log" 2>&1 &
                 for i in $(seq 1 120); do curl -sf "$E2E_LLM_URL/health" > /dev/null && break; sleep 5; done
                 curl -sf "$E2E_LLM_URL/health" || { tail -30 "$RUNNER_TEMP/llama.log"; exit 1; }

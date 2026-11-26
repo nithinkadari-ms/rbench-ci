@@ -298,6 +298,24 @@ def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbe
     return h
 
 
+def alt_question(state, set_name, chat, parsed_dir, enc, method, g, texts, pages, budget, ptexts, tools):
+    """A benchmark-only alternative pipeline (alt.py) answering in place of the harness search; scored the same way."""
+    try:
+        if "chat" not in state:
+            import alt as A
+            state["chat"] = A.AltChat(set_name, chat, parsed_dir, enc)
+        text, used = state["chat"].run(method, g["question"], budget, tools)
+    except Exception as e:  # one method failing must not stop the others
+        C.log("alt failed", method, repr(e)[:300])
+        return dict(ok=False, error=repr(e)[:200])
+    shown = C.Shown(text)
+    th = [shown.contains(t) for t in texts]
+    ph = page_hits(shown, pages, ptexts["harness"])
+    return dict(ok=True, state="answered_with_support", reason="", tokens=used, content_tokens=used, text_hits=th, page_hits=ph,
+                items=0, complete_items=0, evidence_in_complete=[], features={},
+                agent=dict(calls=1, tokens=used, text_hits=th, page_hits=ph))
+
+
 def split_of(set_name, chat, g):
     """Fixed hash split: 30% of documents are the dev split (ViDoRe: of questions; its chats are shared corpora)."""
     key = g["qid"] if set_name == "vidore" or len(chat["docs"]) != 1 else chat["docs"][0]
@@ -329,6 +347,7 @@ def run_chat(job):
         if chunks:
             base = (chunks, BM25([c["text"] for c in chunks]))
     tools = Tools(binary) if "harness" in views else None
+    alt_state = {}
     try:
         for budget in BUDGETS:
             common = []
@@ -373,7 +392,10 @@ def run_chat(job):
                         if lv.get("query") == "hyde":
                             passage = L.hyde(set_name, g["qid"], g["question"])
                             q = (g["question"] + " " + passage) if passage else None
-                        h = harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, vi == 0, q)
+                        if variant.get("alt"):
+                            h = alt_question(alt_state, set_name, chat, parsed_dir, enc, variant["alt"], g, texts, pages, budget, ptexts, tools)
+                        else:
+                            h = harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, vi == 0, q)
                         rec["harness"] = h
                         ht = h.get("tokens") if h.get("ok") else None
                         if ht and base:

@@ -55,8 +55,9 @@ def stats_add(stats, usage, seconds):
     stats["seconds"] = round(stats.get("seconds", 0.0) + seconds, 2)
 
 
-def chat(prompt, max_tokens, stats):
-    body = json.dumps(dict(messages=[dict(role="user", content=prompt)], temperature=0, max_tokens=max_tokens,
+def chat(prompt, max_tokens, stats, system=None, raw=False):
+    messages = ([dict(role="system", content=system)] if system else []) + [dict(role="user", content=prompt)]
+    body = json.dumps(dict(messages=messages, temperature=0, max_tokens=max_tokens,
                            cache_prompt=True)).encode("utf-8")
     req = urllib.request.Request(URL.rstrip("/") + "/v1/chat/completions", data=body,
                                  headers={"Content-Type": "application/json"})
@@ -67,7 +68,7 @@ def chat(prompt, max_tokens, stats):
                 out = json.loads(r.read().decode("utf-8"))
             stats_add(stats, out.get("usage") or {}, time.time() - started)
             text = (out["choices"][0]["message"].get("content") or "").strip()
-            return " ".join(text.split())
+            return text if raw else " ".join(text.split())
         except Exception:  # retried, then the method is skipped for this item
             if attempt == 2:
                 stats["errors"] = stats.get("errors", 0) + 1

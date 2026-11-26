@@ -396,6 +396,10 @@ jobs:
                 for i in $(seq 1 120); do curl -sf "$E2E_PROVIDER_URL/" > /dev/null && break; sleep 5; done
                 curl -sf "$E2E_PROVIDER_URL/" || { tail -20 "$RUNNER_TEMP/provider.log"; exit 1; }
               fi
+              if echo "$E2E_RETR_VARIANTS" | grep -q '"alt"'; then
+                # alt.py pipelines (RAPTOR clustering): scikit-learn (BSD-3) and umap-learn (BSD-3), benchmark only
+                pip install --quiet scikit-learn==1.5.2 umap-learn==0.5.7
+              fi
               if echo "$E2E_RETR_VARIANTS" | grep -q '"llm"'; then
                 # Benchmark-only LLM stand-in: llama.cpp server (MIT) + Qwen2.5-1.5B-Instruct GGUF (Apache-2.0)
                 mkdir -p /home/runner/llm/bin

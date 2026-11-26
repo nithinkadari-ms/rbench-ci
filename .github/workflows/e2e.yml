@@ -44,6 +44,11 @@ on:
         required: false
         default: ""
         type: string
+      systems:
+        description: "Systems to parse (harness,docling); evaluations over several runs take later runs' files first"
+        required: false
+        default: "harness,docling"
+        type: string
 
 permissions:
   contents: read
@@ -224,6 +229,8 @@ jobs:
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/e2e-bin.tgz.enc" | tar xzf - -C "$RUNNER_TEMP"
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
       - name: Parse
+        env:
+          E2E_SYSTEMS: ${{ inputs.systems }}
         run: |
           free -g | head -2
           out="$E2E_OUT/${{ matrix.set }}-${{ matrix.shard }}"

@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C
 
-SYSTEMS = ("harness", "docling")
+SYSTEMS = tuple(s for s in os.environ.get("E2E_SYSTEMS", "harness,docling").split(",") if s in ("harness", "docling")) or ("harness", "docling")
 # Both systems get the same resident-memory cap (the harness's own worker cap is 4096 MiB, with one
 # retry on a fresh worker); a file over it is recorded as memory_cap instead of taking the runner down.
 MEM_CAP_MB = int(os.environ.get("E2E_MEM_CAP_MB", "6144"))

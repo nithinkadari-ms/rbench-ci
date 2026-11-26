@@ -7,7 +7,8 @@ embedder and the fake term-overlap reranker (no Cohere key yet), so the dense an
 stand-ins. Writes OUT_DIR/<set>-questions.jsonl (per question, encrypted by the workflow) and
 OUT_DIR/<set>-summary.json; prints aggregate numbers only.
 
-E2E_RETR_OPTS (JSON, optional): {"split": "dev"|"held"|"all", "budgets": [6000], "lite": true}; lite skips
+E2E_RETR_OPTS (JSON, optional): {"split": "dev"|"held"|"all", "budgets": [6000], "lite": true, "max_chats": N
+(single-file chats, sampled by hash), "max_questions": N (per shared-corpus chat)}; lite skips
 the agent follow-ups, the keyword-only search and the false-complete check (the main search is measured as
 before). E2E_RETR_SHARD "k/n" evaluates one of n shards (single-file chats by document, shared corpora by
 question); `merge` mode recomputes the summary over several shards' questions files:
@@ -24,6 +25,7 @@ from concurrent.futures import ProcessPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C
 import docs as D
+import llm as L
 
 OPTS = json.loads(os.environ.get("E2E_RETR_OPTS") or "{}")
 BUDGETS = tuple(OPTS.get("budgets") or (6000, 2000))
@@ -208,8 +210,8 @@ def features(text):
     return out
 
 
-def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, collect_debug):
-    args = dict(query=g["question"])
+def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, collect_debug, query=None):
+    args = dict(query=query or g["question"])
     if doc_filter:
         args["files"] = ["F%d" % numbers[doc_filter[0]]]
     tools.req(dict(op="reset"))
@@ -356,8 +358,10 @@ def run_chat(job):
                 common.append((g, texts, pages, doc_filter, order, rec))
             for vi, variant in enumerate(variants):
                 opened = False
+                lv = variant.get("llm") or {}
                 if tools:
-                    files = [dict(path=os.path.join(parsed_dir, "harness", d + ".json"), name=d + ".pdf") for d in chat["docs"]]
+                    files = [dict(path=L.enrich(set_name, d, os.path.join(parsed_dir, "harness", d + ".json"), lv.get("summary"), lv.get("context"), enc),
+                                  name=d + ".pdf") for d in chat["docs"]]
                     r = tools.req(dict(variant.get("open", {}), op="open", budget=budget, files=files))
                     opened = r.get("ok")
                     if not opened:
@@ -365,7 +369,11 @@ def run_chat(job):
                 for g, texts, pages, doc_filter, order, base_rec in common:
                     rec = dict(base_rec, variant=variant["name"])
                     if tools and opened:
-                        h = harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, vi == 0)
+                        q = None
+                        if lv.get("query") == "hyde":
+                            passage = L.hyde(set_name, g["qid"], g["question"])
+                            q = (g["question"] + " " + passage) if passage else None
+                        h = harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbers, ptexts, debug, debug_fc, vi == 0, q)
                         rec["harness"] = h
                         ht = h.get("tokens") if h.get("ok") else None
                         if ht and base:
@@ -523,8 +531,15 @@ def select(set_name, chats):
             if n > 1 and int(C.h("shard:" + key), 16) % n != k:
                 continue
             qs.append(g)
+        cap = OPTS.get("max_questions")
+        if cap and len(chat["docs"]) != 1:
+            qs = sorted(qs, key=lambda g: C.h("sample:" + g["qid"]))[:int(cap)]
         if qs:
             out.append(dict(chat, questions=qs))
+    cap = OPTS.get("max_chats")
+    if cap:
+        single = sorted((c for c in out if len(c["docs"]) == 1), key=lambda c: C.h("sample:" + c["docs"][0]))[:int(cap)]
+        out = single + [c for c in out if len(c["docs"]) != 1]
     return out
 
 

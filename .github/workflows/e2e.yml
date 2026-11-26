@@ -366,6 +366,11 @@ jobs:
           done
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
           echo "harness $(ls /home/runner/parsed/harness 2>/dev/null | wc -l) docling $(ls /home/runner/parsed/docling 2>/dev/null | wc -l) runs $(ls /home/runner/parsed/runs-*.jsonl 2>/dev/null | wc -l)"
+      - uses: actions/cache@v4
+        if: startsWith(matrix.name, 'retr-') && contains(inputs.retr_variants, '"llm"')
+        with:
+          path: /home/runner/llm
+          key: e2e-llm-llamacpp-b6000-qwen2.5-1.5b-instruct-q4km
       - name: Evaluate
         env:
           E2E_RETR_VARIANTS: ${{ inputs.retr_variants }}
@@ -388,6 +393,23 @@ jobs:
                 python -I eval/e2e/provider_server.py 8977 > "$RUNNER_TEMP/provider.log" 2>&1 &
                 for i in $(seq 1 120); do curl -sf "$E2E_PROVIDER_URL/" > /dev/null && break; sleep 5; done
                 curl -sf "$E2E_PROVIDER_URL/" || { tail -20 "$RUNNER_TEMP/provider.log"; exit 1; }
+              fi
+              if echo "$E2E_RETR_VARIANTS" | grep -q '"llm"'; then
+                # Benchmark-only LLM stand-in: llama.cpp server (MIT) + Qwen2.5-1.5B-Instruct GGUF (Apache-2.0)
+                mkdir -p /home/runner/llm/bin
+                if [ ! -x /home/runner/llm/bin/llama-server ]; then
+                  curl -sfL -o "$RUNNER_TEMP/llama.zip" https://github.com/ggml-org/llama.cpp/releases/download/b6000/llama-b6000-bin-ubuntu-x64.zip
+                  unzip -q "$RUNNER_TEMP/llama.zip" -d "$RUNNER_TEMP/llama"
+                  cp -r "$(dirname "$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)")"/. /home/runner/llm/bin/
+                fi
+                if [ ! -s /home/runner/llm/model.gguf ]; then
+                  curl -sfL -o /home/runner/llm/model.gguf https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf
+                fi
+                sha256sum /home/runner/llm/model.gguf
+                export E2E_LLM_URL=http://127.0.0.1:8978 E2E_LLM_CACHE="$E2E_OUT/llm-cache" E2E_LLM_WORK="$RUNNER_TEMP/llm-work"
+                LD_LIBRARY_PATH="/home/runner/llm/bin:$LD_LIBRARY_PATH" /home/runner/llm/bin/llama-server -m /home/runner/llm/model.gguf -c 24576 -np 3 -t 4 --host 127.0.0.1 --port 8978 > "$RUNNER_TEMP/llama.log" 2>&1 &
+                for i in $(seq 1 120); do curl -sf "$E2E_LLM_URL/health" > /dev/null && break; sleep 5; done
+                curl -sf "$E2E_LLM_URL/health" || { tail -30 "$RUNNER_TEMP/llama.log"; exit 1; }
               fi
               ;;
           esac

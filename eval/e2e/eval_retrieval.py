@@ -70,6 +70,9 @@ def parse_output(text):
                 unread += re.findall(ID, um.group(1))
         elif line.startswith("not shown (search budget):"):
             unread += re.findall(ID, line)
+        elif line.startswith("complete: ") or line.startswith("complete, lower-ranked: "):
+            for iid in re.findall(ID, line.split(": ", 1)[1]):
+                complete[iid] = True
     st = re.findall(r"^result: (\w+)(?: · (.*))?$", text, re.M)
     return dict(items=items, complete=complete, unread=unread, kinds=kinds, state=st[-1][0] if st else None,
                 reason=(st[-1][1] or "")[:300] if st else "")
@@ -214,7 +217,10 @@ def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbe
         if hit:
             owners = [i for i, s in item_shown if s.contains(t)]
             in_complete.append(any(po["complete"].get(i) for i in owners) if owners else False)
-    h = dict(ok=True, state=po["state"], reason=po["reason"], tokens=res["tokens"], ms=res.get("ms"), text_hits=th, page_hits=ph,
+    import tiktoken
+    content = res["text"].split(chr(10) + "coverage:" + chr(10), 1)[0]
+    content_tokens = len(tiktoken.get_encoding("o200k_base").encode(content, disallowed_special=()))
+    h = dict(ok=True, state=po["state"], reason=po["reason"], tokens=res["tokens"], content_tokens=content_tokens, ms=res.get("ms"), text_hits=th, page_hits=ph,
              items=len(po["items"]), complete_items=sum(1 for v in po["complete"].values() if v),
              evidence_in_complete=in_complete, features=features(res["text"]))
     # false-complete check on complete items (default budget only)
@@ -357,6 +363,11 @@ def run_chat(job):
                             ms = C.Shown(mtext)
                             rec["docling_matched"] = dict(ok=True, tokens=mused, text_hits=[ms.contains(t) for t in texts],
                                                           page_hits=page_hits(ms, pages, ptexts["docling"]))
+                            ct = h.get("content_tokens") or 0
+                            ctext, cused = pack(chunks, order, ct, enc)
+                            cs = C.Shown(ctext)
+                            rec["docling_content"] = dict(ok=True, tokens=cused, text_hits=[cs.contains(t) for t in texts],
+                                                          page_hits=page_hits(cs, pages, ptexts["docling"]))
                     out.append(rec)
     finally:
         if tools:
@@ -398,7 +409,7 @@ def summarize(set_name, rows):
             sub = [r for r in rs if scope == "all" or not r.get("full_context")]
             key = "%d|%s" % (budget, scope)
             s = dict(questions=len(sub))
-            for sysname in ("harness", "docling", "docling_matched"):
+            for sysname in ("harness", "docling", "docling_matched", "docling_content"):
                 ev_rec, all_ev, toks, ids_rec, ids_all = [], [], [], {}, {}
                 for r in sub:
                     x = r.get(sysname)
@@ -418,6 +429,8 @@ def summarize(set_name, rows):
             a_rec, a_all = s.pop("docling_ids")
             b_rec, b_all = s.pop("harness_ids")
             m_rec, m_all = s.pop("docling_matched_ids")
+            c_rec, c_all = s.pop("docling_content_ids")
+            s["paired_recall_content_tokens"] = C.paired(c_rec, b_rec)
             s["paired_recall"] = C.paired(a_rec, b_rec)
             s["paired_all_evidence"] = C.paired(a_all, b_all)
             s["paired_recall_matched_tokens"] = C.paired(m_rec, b_rec)
@@ -515,8 +528,8 @@ def main():
             summ[v["name"]][split] = summarize(set_name, sub)
     C.dump(summ, os.path.join(out_dir, set_name + "-summary.json"))
     lines = ["### Retrieval: %s" % set_name, "",
-             "| variant | split | budget | questions | harness recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | harness tokens | diff at harness tokens [95% CI] | answered: all / none delivered | insufficient: all / none delivered / unanswerable | states |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| variant | split | budget | questions | harness recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | harness tokens | diff at harness tokens [95% CI] | diff at harness content tokens [95% CI] | answered: all / none delivered | insufficient: all / none delivered / unanswerable | states |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for v in variants:
         for split in ("all", "dev", "held"):
             for key, s in summ[v["name"]][split].items():
@@ -526,10 +539,11 @@ def main():
                 h, d = s["harness"], s["docling"]
                 pr, pm = s["paired_recall"], s["paired_recall_matched_tokens"]
                 cross = s["state_by_delivery"]
-                lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s / %s / %s | %s |" % (
+                pc = s.get("paired_recall_content_tokens")
+                lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s / %s / %s | %s |" % (
                     v["name"], split, b, s["questions"], C.fmt(h["evidence_recall"][0]), C.fmt(d["evidence_recall"][0]),
                     C.ci(pr["diff"], pr["lo"], pr["hi"]) if pr else "–", C.fmt(h["all_evidence"][0]), C.fmt(d["all_evidence"][0]),
-                    C.fmt(h["mean_tokens"], 0), C.ci(pm["diff"], pm["lo"], pm["hi"]) if pm else "–",
+                    C.fmt(h["mean_tokens"], 0), C.ci(pm["diff"], pm["lo"], pm["hi"]) if pm else "–", C.ci(pc["diff"], pc["lo"], pc["hi"]) if pc else "–",
                     C.fmt(rate(cross, "all_delivered", "answered_with_support")), C.fmt(rate(cross, "none_delivered", "answered_with_support")),
                     C.fmt(rate(cross, "all_delivered", "insufficient_evidence")), C.fmt(rate(cross, "none_delivered", "insufficient_evidence")),
                     C.fmt(rate(cross, "unanswerable", "insufficient_evidence")), json.dumps(s["states"])))

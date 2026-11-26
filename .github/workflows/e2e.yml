@@ -369,6 +369,13 @@ jobs:
               ;;
             retr-*)
               pip install --quiet -r eval/e2e/requirements.txt
+              if echo "$E2E_RETR_VARIANTS" | grep -q '"local"'; then
+                pip install --quiet fastembed==0.5.1
+                export E2E_PROVIDER_URL=http://127.0.0.1:8977 E2E_PROVIDER_KEY=local
+                python -I eval/e2e/provider_server.py 8977 > "$RUNNER_TEMP/provider.log" 2>&1 &
+                for i in $(seq 1 120); do curl -sf "$E2E_PROVIDER_URL/" > /dev/null && break; sleep 5; done
+                curl -sf "$E2E_PROVIDER_URL/" || { tail -20 "$RUNNER_TEMP/provider.log"; exit 1; }
+              fi
               ;;
           esac
           case "$name" in

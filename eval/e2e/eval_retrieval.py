@@ -5,7 +5,13 @@ usage: python -I eval_retrieval.py SET PARSED_DIR E2E_BIN OUT_DIR [WORKERS]
 PARSED_DIR holds harness/<id>.json and docling/<id>.json. Providers: BM25 plus the fake hashing
 embedder and the fake term-overlap reranker (no Cohere key yet), so the dense and rerank stages are
 stand-ins. Writes OUT_DIR/<set>-questions.jsonl (per question, encrypted by the workflow) and
-OUT_DIR/<set>-summary.json; prints aggregate numbers only."""
+OUT_DIR/<set>-summary.json; prints aggregate numbers only.
+
+E2E_RETR_OPTS (JSON, optional): {"split": "dev"|"held"|"all", "budgets": [6000], "lite": true}; lite skips
+the agent follow-ups, the keyword-only search and the false-complete check (the main search is measured as
+before). E2E_RETR_SHARD "k/n" evaluates one of n shards (single-file chats by document, shared corpora by
+question); `merge` mode recomputes the summary over several shards' questions files:
+python -I eval_retrieval.py merge SET OUT_DIR Q1.jsonl [Q2.jsonl ...]"""
 import collections
 import json
 import math
@@ -19,7 +25,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as C
 import docs as D
 
-BUDGETS = (6000, 2000)
+OPTS = json.loads(os.environ.get("E2E_RETR_OPTS") or "{}")
+BUDGETS = tuple(OPTS.get("budgets") or (6000, 2000))
+LITE = bool(OPTS.get("lite"))
+SPLIT = OPTS.get("split") or "all"
 FULL_CONTEXT = 12000
 ID = r"F\d+(?:\.[a-z][0-9.]*[0-9])?"
 STOP = set("""a an the of and or to in on for with by from at as is are was were be been being this that these those it its
@@ -224,7 +233,7 @@ def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbe
              items=len(po["items"]), complete_items=sum(1 for v in po["complete"].values() if v),
              evidence_in_complete=in_complete, features=features(res["text"]))
     # false-complete check on complete items (default budget only)
-    if budget == BUDGETS[0]:
+    if budget == BUDGETS[0] and not LITE:
         fc, checked = 0, 0
         bodies = dict(po["items"])
         for iid, isc in list(po["complete"].items())[:5]:
@@ -247,7 +256,9 @@ def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbe
         h["false_complete"] = fc
     # agent follow-ups (no LLM): read named gaps, or scan when nothing was found
     agent_text, agent_tokens, calls = res["text"], res["tokens"], 1
-    if po["state"] == "partial_with_missing_items":
+    if LITE:
+        pass
+    elif po["state"] == "partial_with_missing_items":
         for iid in list(dict.fromkeys(po["unread"]))[:3]:
             rr = tools.call("read_section", dict(id=iid))
             calls += 1
@@ -268,7 +279,7 @@ def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbe
                 h["scan_state"] = parse_output(rr["text"])["state"]
     # the same search with the question reduced to its content words (no LLM)
     kw = keywords(g["question"], 8)
-    if budget == BUDGETS[0] and kw:
+    if budget == BUDGETS[0] and kw and not LITE:
         kargs = dict(args, query=" ".join(kw))
         tools.req(dict(op="reset"))
         kr = tools.call("search", kargs)
@@ -498,19 +509,57 @@ def summarize(set_name, rows):
     return res
 
 
+def select(set_name, chats):
+    """Keeps the questions of E2E_RETR_OPTS split and of this job's E2E_RETR_SHARD."""
+    shard = os.environ.get("E2E_RETR_SHARD") or "0/1"
+    k, n = (int(x) for x in shard.split("/"))
+    out = []
+    for chat in chats:
+        qs = []
+        for g in chat["questions"]:
+            if SPLIT != "all" and split_of(set_name, chat, g) != SPLIT:
+                continue
+            key = g["qid"] if len(chat["docs"]) != 1 else chat["docs"][0]
+            if n > 1 and int(C.h("shard:" + key), 16) % n != k:
+                continue
+            qs.append(g)
+        if qs:
+            out.append(dict(chat, questions=qs))
+    return out
+
+
+def report(set_name, rows, out_dir):
+    names = list(dict.fromkeys(r.get("variant") for r in rows if r.get("variant")))
+    summ = {}
+    for v in names:
+        summ[v] = {}
+        for split in ("all", "dev", "held"):
+            sub = [r for r in rows if r.get("variant") == v and (split == "all" or r.get("split") == split)]
+            summ[v][split] = summarize(set_name, sub)
+    C.dump(summ, os.path.join(out_dir, set_name + "-summary.json"))
+    return summ
+
+
 def rate(cross, bucket, state):
     total = sum(v for k, v in cross.items() if k.startswith(bucket + "|"))
     return (cross.get(bucket + "|" + state, 0) / total) if total else None
 
 
 def main():
+    if sys.argv[1] == "merge":
+        set_name, out_dir = sys.argv[2:4]
+        rows = []
+        for p in sys.argv[4:]:
+            rows += C.jsonl(p)
+        report(set_name, rows, out_dir)
+        return
     set_name, parsed_dir, binary, out_dir = sys.argv[1:5]
     workers = int(sys.argv[5]) if len(sys.argv) > 5 else 3
     variants = json.loads(os.environ.get("E2E_RETR_VARIANTS") or "[]") or [dict(name="default", open={})]
     os.makedirs(out_dir, exist_ok=True)
     gold = C.jsonl(os.path.join(C.set_dir(set_name), "gold.jsonl"))
     manifest = C.jsonl(os.path.join(C.set_dir(set_name), "manifest.jsonl"))
-    chats = chats_for(set_name, gold, manifest)
+    chats = select(set_name, chats_for(set_name, gold, manifest))
     C.log("retrieval", set_name, "chats", len(chats), "questions", sum(len(c["questions"]) for c in chats), "variants", [v["name"] for v in variants])
     rows = []
     jobs = [(set_name, c, parsed_dir, binary, variants) for c in chats]
@@ -520,19 +569,13 @@ def main():
             if (i + 1) % 25 == 0:
                 C.log("chats done", i + 1, "/", len(chats))
     C.write_jsonl(os.path.join(out_dir, set_name + "-questions.jsonl"), rows)
-    summ = {}
-    for v in variants:
-        summ[v["name"]] = {}
-        for split in ("all", "dev", "held"):
-            sub = [r for r in rows if r.get("variant") == v["name"] and (split == "all" or r.get("split") == split)]
-            summ[v["name"]][split] = summarize(set_name, sub)
-    C.dump(summ, os.path.join(out_dir, set_name + "-summary.json"))
+    summ = report(set_name, rows, out_dir)
     lines = ["### Retrieval: %s" % set_name, "",
              "| variant | split | budget | questions | harness recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | harness tokens | diff at harness tokens [95% CI] | diff at harness content tokens [95% CI] | answered: all / none delivered | insufficient: all / none delivered / unanswerable | states |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for v in variants:
         for split in ("all", "dev", "held"):
-            for key, s in summ[v["name"]][split].items():
+            for key, s in summ.get(v["name"], {}).get(split, {}).items():
                 b, scope = key.split("|")
                 if scope != "all":
                     continue

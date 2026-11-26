@@ -49,6 +49,11 @@ on:
         required: false
         default: "harness,docling"
         type: string
+      retr_opts:
+        description: 'Retrieval evaluation options as JSON {"split":"dev","budgets":[6000],"lite":true,"shards":{"vidore":4}} (empty = all splits, both budgets, full)'
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -77,6 +82,7 @@ jobs:
           REUSE: ${{ inputs.parse_run }}
           RUN: ${{ github.run_id }}
           ONLY: ${{ inputs.only_shards }}
+          RETR_OPTS: ${{ inputs.retr_opts }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os
@@ -96,9 +102,14 @@ jobs:
               evals.append(dict(name="struct", sets=" ".join(s for s in ("hrdoc", "pmc") if s in sets)))
           if "cracked" in sets:
               evals.append(dict(name="trust", sets="cracked"))
+          retr_shards = json.loads(os.environ.get("RETR_OPTS") or "{}").get("shards") or {}
           for s in ("qasper", "tatdqa", "dude", "longdoc", "vidore"):
               if s in sets:
-                  evals.append(dict(name="retr-" + s, sets=s))
+                  n = int(retr_shards.get(s, 1))
+                  if n > 1:
+                      evals += [dict(name="retr-%s-%d" % (s, k), sets=s, shard="%d/%d" % (k, n)) for k in range(n)]
+                  else:
+                      evals.append(dict(name="retr-" + s, sets=s))
           evals.append(dict(name="robust", sets=""))
           print("sets=" + json.dumps(sets))
           print("shards=" + json.dumps(shards))
@@ -358,6 +369,8 @@ jobs:
       - name: Evaluate
         env:
           E2E_RETR_VARIANTS: ${{ inputs.retr_variants }}
+          E2E_RETR_OPTS: ${{ inputs.retr_opts }}
+          E2E_RETR_SHARD: ${{ matrix.shard || '0/1' }}
         run: |
           set -e
           name="${{ matrix.name }}"
@@ -387,7 +400,7 @@ jobs:
             struct) python -I eval/e2e/eval_struct.py /home/runner/parsed "$E2E_OUT" ;;
             trust) python -I eval/e2e/eval_trust.py /home/runner/parsed "$E2E_OUT" ;;
             robust) python -I eval/e2e/eval_robust.py "$E2E_OUT" /home/runner/parsed/runs-*.jsonl ;;
-            retr-*) python -I eval/e2e/eval_retrieval.py "${name#retr-}" /home/runner/parsed "$RUNNER_TEMP/bin/e2e" "$E2E_OUT" 3 ;;
+            retr-*) python -I eval/e2e/eval_retrieval.py "${{ matrix.sets }}" /home/runner/parsed "$RUNNER_TEMP/bin/e2e" "$E2E_OUT" 3 ;;
           esac
       - name: Encrypt
         if: success() || failure()

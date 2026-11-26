@@ -19,6 +19,10 @@ from fastembed.rerank.cross_encoder import TextCrossEncoder
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
 LOCK = threading.Lock()
+# At most two rerank calls at a time, in small batches: unbounded parallel calls over long
+# passages most likely ran a runner out of memory (QASPER, run 45751844314).
+RERANK_SLOTS = threading.Semaphore(2)
+RERANK_BATCH = 16
 EMBED = TextEmbedding(EMBED_MODEL)
 RERANK = TextCrossEncoder(RERANK_MODEL)
 CACHE = {}
@@ -40,7 +44,8 @@ def embed(texts, query):
 def rerank(query, documents):
     STATS["rerank_calls"] += 1
     STATS["rerank_pairs"] += len(documents)
-    scores = list(RERANK.rerank(query, documents))
+    with RERANK_SLOTS:
+        scores = list(RERANK.rerank(query, documents, batch_size=RERANK_BATCH))
     return [1.0 / (1.0 + math.exp(-float(s))) for s in scores]
 
 

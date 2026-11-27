@@ -1,0 +1,723 @@
+name: portability
+
+# Does the harness build and work beyond ubuntu-latest x86-64? Builds and tests one source commit
+# on Windows x64, macOS arm64, Linux arm64 and (as the comparison baseline) Linux x64, builds a
+# production-like container and runs it under a memory limit next to Postgres, parses the same
+# sample of real files everywhere and compares the trees.
+#
+# Layout in this repository: this file at .github/workflows/portability.yml, the scripts, the
+# Dockerfile and Dockerfile.dockerignore in portability/ (checked out to _ci/portability).
+# Logs carry counts, statuses, test names and build-error locations only; everything else (full
+# logs, trees, page images, per-file comparisons) is in one encrypted artifact per job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Full commit SHA of the source repository"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portability-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  DOCLING_TAG: v2.84.0
+  DOCLING_COMMIT: cfb8df247f555b61251f36925a6a6312c19a6513
+  DOCLING_FORMATS: pdf scanned docx pptx xlsx html md csv rtf odf doc xls ppt epub tiff webp email latex asciidoc jats mhtml pages numbers keynote
+  PGFACTS: >-
+    SELECT json_build_object('version', current_setting('server_version'),
+    'server_encoding', current_setting('server_encoding'),
+    'db_encoding', pg_encoding_to_char(d.encoding), 'db_collate', d.datcollate,
+    'template1', (SELECT pg_encoding_to_char(encoding) || ' ' || datcollate FROM pg_database WHERE datname = 'template1'),
+    'timezone', current_setting('TimeZone'),
+    'vector', (SELECT default_version FROM pg_available_extensions WHERE name = 'vector'))::text
+    FROM pg_database d WHERE d.datname = current_database()
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: windows-x64
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Input
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if ! printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::ref must be a full 40-character commit SHA"
+            exit 1
+          fi
+
+      # Measured against the same bytes everywhere: no CRLF rewriting of checked-out files (the
+      # eol step reports what a default Windows clone would rewrite), long paths allowed.
+      - name: Git settings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: _ci
+          sparse-checkout: portability
+          persist-credentials: false
+
+      - name: Paths
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REF"
+          mixed() { if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+          tmp=$(mixed "$RUNNER_TEMP")
+          ws=$(mixed "$GITHUB_WORKSPACE")
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then exe=".exe"; fi
+          {
+            echo "TMPM=$tmp"
+            echo "WS=$ws"
+            echo "OUT=$tmp/out"
+            echo "EXE=$exe"
+            echo "CORPUS=$tmp/docling.rs"
+            echo "RENDERERS=$tmp/renderers"
+            echo "MODELS=$ws/.models"
+            echo "CI_DIR=$ws/_ci/portability"
+            echo "PGURL=postgres://contextual:contextual@localhost:5432/contextual_test"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$tmp/out/logs"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Venv
+        run: |
+          python -m venv "$TMPM/venv"
+          if [ -d "$TMPM/venv/Scripts" ]; then vpy="$TMPM/venv/Scripts/python$EXE"; else vpy="$TMPM/venv/bin/python"; fi
+          "$vpy" -m pip install --quiet maturin==1.8.3 psutil==7.0.0
+          echo "VPY=$vpy" >> "$GITHUB_ENV"
+
+      - name: Runner
+        run: python "$CI_DIR/platform_info.py" --meta "$OUT/meta.json" --platform "${{ matrix.platform }}"
+
+      - name: Toolchain
+        run: |
+          if ! command -v rustup > /dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+          rustc -vV | grep -E '^(release|host):' | tr '\n' ' '
+          echo
+          df -h . | tail -1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+          cache-on-failure: true
+
+      - name: Drop half-built build-script outputs
+        run: python "$CI_DIR/clean_stale_build.py" target
+
+      - uses: actions/cache@v4
+        with:
+          path: .models
+          key: models-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/manifest.json') }}
+
+      - name: Models
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install --quiet certifi
+            export SSL_CERT_FILE="$(python -m certifi)"
+          fi
+          status=0
+          python scripts/fetch_models.py > "$OUT/logs/models.log" 2>&1 || status=$?
+          tail -1 "$OUT/logs/models.log"
+          exit $status
+
+      - name: Postgres (Linux)
+        id: pg_linux
+        if: (success() || failure()) && runner.os == 'Linux'
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_USER=contextual -e POSTGRES_PASSWORD=contextual \
+            -e POSTGRES_DB=contextual_test pgvector/pgvector:0.8.0-pg17 > /dev/null
+          for _ in $(seq 1 90); do
+            docker exec pg pg_isready -h 127.0.0.1 -U contextual -d contextual_test > /dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec pg psql -h 127.0.0.1 -U contextual -d contextual_test -Atc "$PGFACTS" | tee "$OUT/postgres.json"
+
+      - name: Postgres (macOS)
+        id: pg_macos
+        if: (success() || failure()) && runner.os == 'macOS'
+        run: |
+          brew install postgresql@17 > "$OUT/logs/postgres-install.log" 2>&1
+          prefix=$(brew --prefix postgresql@17)
+          export PATH="$prefix/bin:$PATH"
+          initdb -D "$RUNNER_TEMP/pgdata" -U postgres -A trust > "$OUT/logs/initdb.log" 2>&1
+          pg_ctl -D "$RUNNER_TEMP/pgdata" -l "$OUT/logs/postgres.log" -o "-p 5432 -c listen_addresses=localhost" -w start > /dev/null
+          git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git "$RUNNER_TEMP/pgvector"
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$prefix/bin/pg_config" OPTFLAGS="" > "$OUT/logs/pgvector.log" 2>&1
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$prefix/bin/pg_config" install >> "$OUT/logs/pgvector.log" 2>&1
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -q \
+            -c "CREATE ROLE contextual LOGIN SUPERUSER PASSWORD 'contextual'" \
+            -c "CREATE DATABASE contextual_test OWNER contextual ENCODING 'UTF8' TEMPLATE template0"
+          psql "$PGURL" -Atc "$PGFACTS" | tee "$OUT/postgres.json"
+
+      # The image's preinstalled PostgreSQL (PGROOT, PGBIN, PGPASSWORD=root) with pgvector built
+      # from source with nmake; the database is created as UTF8 explicitly (the cluster's own
+      # template1 encoding is recorded in postgres.json).
+      - name: Postgres (Windows)
+        id: pg_windows
+        if: (success() || failure()) && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:PGROOT -or -not (Test-Path (Join-Path $env:PGROOT 'bin\pg_config.exe'))) {
+            choco install postgresql17 --no-progress -y --params '/Password:root' | Out-Null
+            $env:PGROOT = 'C:\Program Files\PostgreSQL\17'
+          }
+          $env:PGPASSWORD = 'root'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $src = Join-Path $env:RUNNER_TEMP 'pgvector'
+          git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git $src
+          $script = Join-Path $env:RUNNER_TEMP 'pgvector.cmd'
+          $log = Join-Path $env:RUNNER_TEMP 'out\logs\pgvector.log'
+          Set-Content -Path $script -Encoding ascii -Value @(
+            "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul",
+            "set `"PGROOT=$env:PGROOT`"",
+            "cd /d `"$src`"",
+            "nmake /NOLOGO /F Makefile.win > `"$log`" 2>&1 || exit /b 1",
+            "nmake /NOLOGO /F Makefile.win install >> `"$log`" 2>&1 || exit /b 1"
+          )
+          cmd /c $script
+          if ($LASTEXITCODE -ne 0) { throw "pgvector build failed (see pgvector.log in the artifact)" }
+          $service = Get-Service -Name 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $service.Name -StartupType Manual
+          Start-Service -Name $service.Name
+          $psql = Join-Path $env:PGROOT 'bin\psql.exe'
+          & $psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -q `
+            -c "CREATE ROLE contextual LOGIN SUPERUSER PASSWORD 'contextual'" `
+            -c "CREATE DATABASE contextual_test OWNER contextual ENCODING 'UTF8' TEMPLATE template0"
+          if ($LASTEXITCODE -ne 0) { throw "creating the test database failed" }
+          $facts = & $psql $env:PGURL -Atc $env:PGFACTS
+          $facts
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'out\postgres.json') -Value $facts -Encoding utf8NoBOM
+
+      - name: Build
+        id: build
+        if: success() || failure()
+        timeout-minutes: 120
+        run: >-
+          python "$CI_DIR/run_tests.py" --name build --log "$OUT/logs/build.log" --summary "$OUT/tests.json" --
+          cargo build --workspace --exclude contextual-py --all-targets --all-features
+
+      # Information: the Python extension through plain cargo (CI only ever builds it with
+      # maturin, which adds the platform's extension-module link arguments).
+      - name: Plain cargo build of the Python extension
+        id: pyext_cargo
+        if: success() || failure()
+        continue-on-error: true
+        run: >-
+          python "$CI_DIR/run_tests.py" --name cargo-build-contextual-py --log "$OUT/logs/pyext-cargo.log"
+          --summary "$OUT/tests.json" -- cargo build -p contextual-py
+
+      - name: Test
+        id: test
+        if: success() || failure()
+        timeout-minutes: 60
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_REQUIRE_POSTGRES: "1"
+        run: |
+          status=0
+          python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" -- \
+            cargo test --workspace --exclude contextual-py --all-features --no-fail-fast || status=1
+          python "$CI_DIR/run_tests.py" --name test-e2e-example --log "$OUT/logs/test-e2e.log" --summary "$OUT/tests.json" -- \
+            cargo test -p contextual-worker --example e2e || status=1
+          exit $status
+
+      - uses: actions/cache/restore@v4
+        id: renderers_cache
+        if: success() || failure()
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-${{ matrix.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-v1
+
+      - name: Build renderers
+        id: renderers
+        if: success() || failure()
+        timeout-minutes: 60
+        run: |
+          status=0
+          python "$CI_DIR/build_renderers.py" --dest "$RENDERERS" --work "$TMPM/renderer-src" \
+            --patch scripts/patch_renderers_zip9.py > "$OUT/logs/renderers.log" 2>&1 || status=$?
+          grep -E '^(wordcraft|deckcraft)-cli: ' "$OUT/logs/renderers.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit $status
+
+      - uses: actions/cache/save@v4
+        if: (success() || failure()) && steps.renderers.outcome == 'success' && steps.renderers_cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-${{ matrix.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-v1
+
+      - name: Corpus
+        id: corpus
+        if: success() || failure()
+        run: |
+          git clone --quiet --depth 1 --branch "$DOCLING_TAG" --filter=blob:none --sparse \
+            https://github.com/docling-project/docling.rs.git "$CORPUS"
+          test "$(git -C "$CORPUS" rev-parse HEAD)" = "$DOCLING_COMMIT"
+          git -C "$CORPUS" sparse-checkout set $(for f in $DOCLING_FORMATS; do printf 'tests/data/%s/sources ' "$f"; done)
+
+      - name: Line endings
+        id: eol
+        if: success() || failure()
+        run: |
+          extra=""
+          if [ "$RUNNER_OS" = Windows ]; then
+            extra="--materialize $TMPM/crlf --sample-repo $WS --sample-docling $CORPUS/tests/data"
+          fi
+          only=""
+          for f in $DOCLING_FORMATS; do only="$only --only docling=tests/data/$f/sources"; done
+          python "$CI_DIR/eol_audit.py" --repo "contextual=$WS" --repo "docling=$CORPUS" $only --out "$OUT/eol.json" $extra
+
+      # smoke.py unchanged first (what CI runs); when it fails, once more with forward-slash
+      # temporary paths (smoke_compat.py) to see whether anything beyond its TOML paths breaks.
+      - name: Python bindings
+        id: python
+        if: success() || failure()
+        timeout-minutes: 60
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+        run: |
+          export CONTEXTUAL_MODELS_DIR="$MODELS"
+          export CONTEXTUAL_DOCX_RENDERER="$RENDERERS/wordcraft-cli$EXE"
+          export CONTEXTUAL_PPTX_RENDERER="$RENDERERS/deckcraft-cli$EXE"
+          export VIRTUAL_ENV="$TMPM/venv"
+          python "$CI_DIR/run_tests.py" --name maturin-develop --log "$OUT/logs/maturin.log" --summary "$OUT/tests.json" -- \
+            "$VPY" -m maturin develop -m crates/contextual-py/Cargo.toml
+          status=0
+          python "$CI_DIR/run_smoke.py" --name smoke --log "$OUT/logs/smoke.log" --summary "$OUT/tests.json" -- \
+            "$VPY" crates/contextual-py/tests/smoke.py || status=1
+          if [ $status -ne 0 ]; then
+            python "$CI_DIR/run_smoke.py" --name smoke-compat --log "$OUT/logs/smoke-compat.log" --summary "$OUT/tests.json" -- \
+              "$VPY" "$CI_DIR/smoke_compat.py" crates/contextual-py/tests/smoke.py || true
+          fi
+          exit $status
+
+      - name: Parse sample
+        id: parse
+        if: success() || failure()
+        timeout-minutes: 150
+        run: >-
+          "$VPY" "$CI_DIR/parse_sample.py" --e2e "target/debug/examples/e2e$EXE" --models "$MODELS"
+          --repo "$WS" --docling "$CORPUS/tests/data" --out "$OUT/parse" --platform "${{ matrix.platform }}"
+          --budget-minutes 140
+
+      - name: Parse CRLF copies
+        id: parse_crlf
+        if: (success() || failure()) && runner.os == 'Windows'
+        timeout-minutes: 30
+        run: >-
+          "$VPY" "$CI_DIR/parse_sample.py" --e2e "target/debug/examples/e2e$EXE" --models "$MODELS"
+          --files "$TMPM/crlf/files.json" --out "$OUT/parse-crlf" --platform "${{ matrix.platform }}-crlf"
+          --budget-minutes 25
+
+      - name: Render sample pages
+        id: render
+        if: success() || failure()
+        run: >-
+          python "$CI_DIR/render_sample.py" --worker "$WS/target/debug/contextual-worker$EXE"
+          --docx-renderer "$RENDERERS/wordcraft-cli$EXE" --pptx-renderer "$RENDERERS/deckcraft-cli$EXE"
+          --repo "$WS" --docling "$CORPUS/tests/data" --out "$OUT/renders"
+
+      # Last, with their own time limits: the corpus gates (CI's quality bar), the render tests
+      # and the retrieval evaluation, then clippy (information: warnings in platform-only code).
+      - name: Corpus, render and retrieval evaluation
+        id: eval
+        if: success() || failure()
+        timeout-minutes: 90
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_REQUIRE_RENDERERS: "1"
+        run: |
+          export CONTEXTUAL_CORPUS_DIR="$CORPUS/tests/data"
+          export CONTEXTUAL_MODELS_DIR="$MODELS"
+          export CONTEXTUAL_EVAL_OUT="$OUT/eval-out"
+          export CONTEXTUAL_DOCX_RENDERER="$RENDERERS/wordcraft-cli$EXE"
+          export CONTEXTUAL_PPTX_RENDERER="$RENDERERS/deckcraft-cli$EXE"
+          status=0
+          python "$CI_DIR/run_tests.py" --name render --log "$OUT/logs/render.log" --summary "$OUT/tests.json" -- \
+            cargo test -p contextual-worker --test render -- --nocapture || status=1
+          python "$CI_DIR/run_tests.py" --name corpus --log "$OUT/logs/corpus.log" --summary "$OUT/tests.json" -- \
+            cargo test -p contextual-worker --test corpus -- --nocapture || status=1
+          CONTEXTUAL_REQUIRE_RETRIEVAL_EVAL=1 CONTEXTUAL_REQUIRE_CORPUS=1 \
+            python "$CI_DIR/run_tests.py" --name retrieval-eval --log "$OUT/logs/retrieval-eval.log" --summary "$OUT/tests.json" -- \
+            cargo test -p contextual-worker --test retrieval_eval -- --nocapture || status=1
+          exit $status
+
+      - name: Clippy
+        id: clippy
+        if: success() || failure()
+        continue-on-error: true
+        timeout-minutes: 30
+        run: >-
+          python "$CI_DIR/run_tests.py" --name clippy --log "$OUT/logs/clippy.log" --summary "$OUT/tests.json" --
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Binary facts
+        if: success() || failure()
+        run: |
+          ext=$("$VPY" -c "import contextual, glob, os; d = os.path.dirname(contextual.__file__); print((glob.glob(os.path.join(d, '*.pyd')) + glob.glob(os.path.join(d, '*.so')) + [contextual.__file__])[0])" 2> /dev/null || true)
+          python "$CI_DIR/platform_info.py" --meta "$OUT/meta.json" --platform "${{ matrix.platform }}" \
+            --binary "$WS/target/debug/contextual-worker$EXE" --binary "$RENDERERS/wordcraft-cli$EXE" \
+            --binary "$RENDERERS/deckcraft-cli$EXE" ${ext:+--binary "$ext"}
+
+      - name: Stages
+        if: always()
+        env:
+          S_postgres: ${{ steps.pg_linux.outcome }}${{ steps.pg_macos.outcome }}${{ steps.pg_windows.outcome }}
+          S_build: ${{ steps.build.outcome }}
+          S_pyext_cargo: ${{ steps.pyext_cargo.outcome }}
+          S_clippy: ${{ steps.clippy.outcome }}
+          S_test: ${{ steps.test.outcome }}
+          S_renderers: ${{ steps.renderers.outcome }}
+          S_corpus_eval: ${{ steps.eval.outcome }}
+          S_python_smoke: ${{ steps.python.outcome }}
+          S_parse: ${{ steps.parse.outcome }}
+          S_parse_crlf: ${{ steps.parse_crlf.outcome }}
+          S_render: ${{ steps.render.outcome }}
+          S_eol: ${{ steps.eol.outcome }}
+          S_corpus_checkout: ${{ steps.corpus.outcome }}
+        run: |
+          python - "$OUT/stages.json" << 'EOF'
+          import json, os, sys
+          stages = {k[2:]: (v.replace("skipped", "") or "skipped") for k, v in os.environ.items() if k.startswith("S_")}
+          json.dump(stages, open(sys.argv[1], "w"), indent=1, sort_keys=True)
+          print(", ".join(f"{k} {v}" for k, v in sorted(stages.items())))
+          EOF
+
+      - name: Encrypt artifact
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          openssl_bin=openssl
+          if [ "$RUNNER_OS" = macOS ]; then
+            openssl_bin="$(brew --prefix openssl@3 2> /dev/null)/bin/openssl"
+            if [ ! -x "$openssl_bin" ]; then brew install openssl@3 > /dev/null 2>&1; openssl_bin="$(brew --prefix openssl@3)/bin/openssl"; fi
+          fi
+          cd "${TMPM:-$RUNNER_TEMP}"
+          if [ -d out ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - out | "$openssl_bin" enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "portability-${{ matrix.platform }}.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portability-${{ matrix.platform }}
+          path: ${{ runner.temp }}/portability-${{ matrix.platform }}.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+  docker:
+    name: docker-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Input
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if ! printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::ref must be a full 40-character commit SHA"
+            exit 1
+          fi
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tail -1
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: _ci
+          sparse-checkout: portability
+          persist-credentials: false
+
+      - name: Paths
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REF"
+          {
+            echo "OUT=$RUNNER_TEMP/out"
+            echo "CORPUS=$RUNNER_TEMP/docling.rs"
+            echo "MODELS=$GITHUB_WORKSPACE/.models"
+            echo "CI_DIR=$GITHUB_WORKSPACE/_ci/portability"
+            echo "IMAGE=contextual-portability:ci"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out/logs"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Runner
+        run: python "$CI_DIR/platform_info.py" --meta "$OUT/meta.json" --platform docker-x64
+
+      - uses: actions/cache@v4
+        with:
+          path: .models
+          key: models-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/manifest.json') }}
+
+      - name: Models
+        run: |
+          status=0
+          python scripts/fetch_models.py > "$OUT/logs/models.log" 2>&1 || status=$?
+          tail -1 "$OUT/logs/models.log"
+          exit $status
+
+      - name: Corpus
+        run: |
+          git clone --quiet --depth 1 --branch "$DOCLING_TAG" --filter=blob:none --sparse \
+            https://github.com/docling-project/docling.rs.git "$CORPUS"
+          test "$(git -C "$CORPUS" rev-parse HEAD)" = "$DOCLING_COMMIT"
+          git -C "$CORPUS" sparse-checkout set $(for f in $DOCLING_FORMATS; do printf 'tests/data/%s/sources ' "$f"; done)
+
+      - name: Build image
+        id: image
+        timeout-minutes: 120
+        run: |
+          status=0
+          docker build --progress=plain -f _ci/portability/Dockerfile -t "$IMAGE" . > "$OUT/logs/docker-build.log" 2>&1 || status=$?
+          grep -oE 'docker-build: .*' "$OUT/logs/docker-build.log" | tail -1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if [ $status -ne 0 ]; then
+            grep -E '^error(\[E[0-9]+\])?: |^ERROR|^#[0-9]+ ERROR' "$OUT/logs/docker-build.log" | cut -c1-200 | head -20 || true
+            exit $status
+          fi
+          size=$(docker image inspect --format '{{.Size}}' "$IMAGE")
+          echo "image $IMAGE: $((size / 1048576)) MiB" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker run --rm --entrypoint cat "$IMAGE" /app/build-info.json > "$OUT/build-info.json"
+
+      - name: Postgres
+        id: pg
+        if: success() || failure()
+        run: |
+          docker network create ctxnet > /dev/null
+          docker run -d --name pg --network ctxnet -e POSTGRES_USER=contextual -e POSTGRES_PASSWORD=contextual \
+            -e POSTGRES_DB=contextual_test pgvector/pgvector:0.8.0-pg17 > /dev/null
+          for _ in $(seq 1 90); do
+            docker exec pg pg_isready -h 127.0.0.1 -U contextual -d contextual_test > /dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec pg psql -h 127.0.0.1 -U contextual -d contextual_test -Atc "$PGFACTS" | tee "$OUT/postgres.json"
+
+      # Every run: non-root user from the image, read-only root filesystem, tmpfs /tmp, a volume
+      # for the blob store, models and samples mounted read-only, 6 GB memory with no swap, no
+      # capabilities, no privilege gain, a process limit.
+      - name: Run tools in the container
+        id: tools
+        if: success() || failure()
+        timeout-minutes: 45
+        run: |
+          mkdir -p "$OUT/container"
+          chmod 777 "$OUT/container"
+          docker volume create ctxdata > /dev/null
+          common=(--network ctxnet --read-only --tmpfs /tmp:rw,nosuid,nodev,size=2g --memory=6g --memory-swap=6g
+            --pids-limit=1024 --cap-drop=ALL --security-opt=no-new-privileges
+            -v "$MODELS:/models:ro" -v "$GITHUB_WORKSPACE/eval:/samples/repo/eval:ro"
+            -v "$GITHUB_WORKSPACE/crates/contextual-worker/tests/fixtures:/samples/repo/crates/contextual-worker/tests/fixtures:ro"
+            -v "$CORPUS/tests/data:/samples/docling:ro" -v ctxdata:/data -v "$OUT/container:/out"
+            -e CONTEXTUAL_TEST_POSTGRES_URL=postgres://contextual:contextual@pg:5432/contextual_test)
+          printf '%s\n' "${common[@]}" > "$RUNNER_TEMP/docker-args"
+          status=0
+          docker run --name ctx-tools "${common[@]}" "$IMAGE" python3 /app/portability/docker_tools.py \
+            --repo /samples/repo --docling /samples/docling --out /out/docker-tools.json > "$OUT/logs/docker-tools.log" 2>&1 || status=$?
+          echo "tools container: OOMKilled, exit: $(docker inspect -f '{{.State.OOMKilled}}, {{.State.ExitCode}}' ctx-tools)" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(ingest|tools|deleted)' "$OUT/logs/docker-tools.log" | cut -c1-1500 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if [ -f "$OUT/container/docker-tools.json" ]; then cp "$OUT/container/docker-tools.json" "$OUT/docker-tools.json"; fi
+          exit $status
+
+      - name: Parse sample in the container
+        id: parse
+        if: success() || failure()
+        timeout-minutes: 120
+        run: |
+          mapfile -t common < "$RUNNER_TEMP/docker-args"
+          status=0
+          docker run --name ctx-parse "${common[@]}" "$IMAGE" python3 /app/portability/parse_sample.py \
+            --e2e /app/bin/e2e --models /models --repo /samples/repo --docling /samples/docling \
+            --out /out/parse --platform docker-x64 --budget-minutes 110 --cgroup > "$OUT/logs/docker-parse.log" 2>&1 || status=$?
+          echo "parse container: OOMKilled, exit: $(docker inspect -f '{{.State.OOMKilled}}, {{.State.ExitCode}}' ctx-parse)"
+          grep -E '^docker-x64: ' "$OUT/logs/docker-parse.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit $status
+
+      # The same PDFs with the host font directories switched off (DOCLING_RS_SYSTEM_FONTS=0):
+      # how much a host without the CI runner's fonts changes the trees.
+      - name: Parse PDFs without host fonts
+        id: parse_nofonts
+        if: success() || failure()
+        timeout-minutes: 60
+        run: |
+          mapfile -t common < "$RUNNER_TEMP/docker-args"
+          status=0
+          docker run --name ctx-nofonts "${common[@]}" "$IMAGE" python3 /app/portability/parse_sample.py \
+            --e2e /app/bin/e2e --models /models --repo /samples/repo --docling /samples/docling --only-ext pdf \
+            --extra-env DOCLING_RS_SYSTEM_FONTS=0 --out /out/parse-nofonts --platform docker-x64-nofonts \
+            --budget-minutes 50 --cgroup > "$OUT/logs/docker-nofonts.log" 2>&1 || status=$?
+          grep -E '^docker-x64-nofonts: ' "$OUT/logs/docker-nofonts.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit $status
+
+      - name: Stages
+        if: always()
+        env:
+          S_image: ${{ steps.image.outcome }}
+          S_postgres: ${{ steps.pg.outcome }}
+          S_container_tools: ${{ steps.tools.outcome }}
+          S_parse: ${{ steps.parse.outcome }}
+          S_parse_nofonts: ${{ steps.parse_nofonts.outcome }}
+        run: |
+          python - "$OUT/stages.json" << 'EOF'
+          import json, os, sys
+          stages = {k[2:]: v or "skipped" for k, v in os.environ.items() if k.startswith("S_")}
+          json.dump(stages, open(sys.argv[1], "w"), indent=1, sort_keys=True)
+          print(", ".join(f"{k} {v}" for k, v in sorted(stages.items())))
+          EOF
+
+      - name: Encrypt artifact
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          cd "$RUNNER_TEMP"
+          if [ -d out ] && [ -n "$ARTIFACT_KEY" ]; then
+            sudo chown -R "$(id -u):$(id -g)" out
+            tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out portability-docker-x64.tgz.enc
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portability-docker-x64
+          path: ${{ runner.temp }}/portability-docker-x64.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+  compare:
+    name: compare
+    needs: [native, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: _ci
+          sparse-checkout: portability
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: portability-*
+          path: ${{ runner.temp }}/enc
+          merge-multiple: true
+
+      - name: Decrypt
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/platforms"
+          found=0
+          for file in "$RUNNER_TEMP"/enc/*.tgz.enc; do
+            [ -e "$file" ] || continue
+            name=$(basename "$file" .tgz.enc)
+            mkdir -p "$RUNNER_TEMP/platforms/$name"
+            if openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$file" | tar xzf - -C "$RUNNER_TEMP/platforms/$name"; then
+              found=$((found + 1))
+            else
+              echo "could not decrypt $name"
+            fi
+          done
+          echo "$found platform artifacts"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compare
+        if: success() || failure()
+        run: |
+          python -m pip install --quiet pillow==11.3.0
+          mkdir -p "$RUNNER_TEMP/compare"
+          status=0
+          python _ci/portability/compare.py --root "$RUNNER_TEMP/platforms" --baseline linux-x64 \
+            --out "$RUNNER_TEMP/compare" > "$RUNNER_TEMP/compare/compare.log" 2>&1 || status=$?
+          if [ -f "$RUNNER_TEMP/compare/report.md" ]; then
+            cat "$RUNNER_TEMP/compare/report.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/compare/report.md"
+          fi
+          if [ $status -ne 0 ]; then tail -5 "$RUNNER_TEMP/compare/compare.log"; fi
+          exit $status
+
+      - name: Encrypt artifact
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          cd "$RUNNER_TEMP"
+          if [ -d compare ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - compare | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out portability-compare.tgz.enc
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portability-compare
+          path: ${{ runner.temp }}/portability-compare.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1

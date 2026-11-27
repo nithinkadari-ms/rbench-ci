@@ -1,0 +1,7 @@
+**/.git
+target
+.models
+eval-out
+notices
+_ci
+!_ci/portability

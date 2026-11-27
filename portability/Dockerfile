@@ -4,7 +4,7 @@
 # from it); Dockerfile.dockerignore next to this file keeps .git, target, .models and the CI
 # checkout out of the context except _ci/portability.
 #
-# Runtime: Debian 12 slim with Python 3.12, a non-root user, the worker, the Office renderers and
+# Runtime: Debian 13 slim with Python 3.12, a non-root user, the worker, the Office renderers and
 # the `contextual` wheel. Models are mounted read-only at /models (not baked: 690 MB that change
 # with models/manifest.json, not with the code). Run it with a read-only root filesystem, a tmpfs
 # on /tmp and a writable volume on /data (the blob store):
@@ -12,10 +12,12 @@
 #   docker run --read-only --tmpfs /tmp --memory=6g -v models:/models:ro -v data:/data \
 #     -e CONTEXTUAL_TEST_POSTGRES_URL=postgres://... contextual-portability:ci python3 your_app.py
 #
-# Built on the same Debian release it runs on: binaries linked on a newer glibc (ubuntu-24.04 has
-# 2.39, Debian 12 has 2.36) can need symbol versions the runtime image lacks.
+# Built on the same Debian release it runs on: binaries linked on a newer glibc can need symbol
+# versions the runtime image lacks. Debian 13 is the oldest Debian that links: ONNX Runtime 1.31's
+# prebuilt static library (ort-sys) needs GCC 13's libstdc++ (GLIBCXX_3.4.31, _M_replace_cold),
+# and Debian 12 has GCC 12's.
 
-FROM rust:1-bookworm AS build
+FROM rust:1-trixie AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv binutils \
  && rm -rf /var/lib/apt/lists/*
@@ -36,12 +38,12 @@ RUN mkdir -p /out/bin \
  && python3 _ci/portability/platform_info.py --meta /out/build-info.json --platform docker-build \
       --binary /out/bin/contextual-worker --binary /out/bin/wordcraft-cli --binary /out/bin/deckcraft-cli
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 # Fonts: docling.rs draws PDF text in non-embedded fonts (the standard 14) with the host's
 # faces; without any, glyphs become outlined boxes and the layout model sees a different page.
 # Liberation and DejaVu are what the ubuntu CI runner has.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends fonts-liberation2 fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends fonts-liberation fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app \
  && mkdir -p /data /models \

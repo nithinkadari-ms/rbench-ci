@@ -17,6 +17,11 @@ on:
         description: "Full commit SHA of the source repository"
         required: true
         type: string
+      parse_env:
+        description: "Extra environment for the sample parses, KEY=VALUE separated by spaces (e.g. DOCLING_RS_FP32=1)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -343,19 +348,23 @@ jobs:
         id: parse
         if: success() || failure()
         timeout-minutes: 150
+        env:
+          PARSE_ENV: ${{ inputs.parse_env }}
         run: >-
           "$VPY" "$CI_DIR/parse_sample.py" --e2e "target/debug/examples/e2e$EXE" --models "$MODELS"
           --repo "$WS" --docling "$CORPUS/tests/data" --out "$OUT/parse" --platform "${{ matrix.platform }}"
-          --budget-minutes 140
+          --budget-minutes 140 ${PARSE_ENV:+--extra-env $PARSE_ENV}
 
       - name: Parse CRLF copies
         id: parse_crlf
         if: (success() || failure()) && runner.os == 'Windows'
         timeout-minutes: 30
+        env:
+          PARSE_ENV: ${{ inputs.parse_env }}
         run: >-
           "$VPY" "$CI_DIR/parse_sample.py" --e2e "target/debug/examples/e2e$EXE" --models "$MODELS"
           --files "$TMPM/crlf/files.json" --out "$OUT/parse-crlf" --platform "${{ matrix.platform }}-crlf"
-          --budget-minutes 25
+          --budget-minutes 25 ${PARSE_ENV:+--extra-env $PARSE_ENV}
 
       - name: Render sample pages
         id: render
@@ -426,7 +435,7 @@ jobs:
         run: |
           python - "$OUT/stages.json" << 'EOF'
           import json, os, sys
-          stages = {k[2:]: (v.replace("skipped", "") or "skipped") for k, v in os.environ.items() if k.startswith("S_")}
+          stages = {k[2:].lower(): (v.replace("skipped", "") or "skipped") for k, v in os.environ.items() if k.startswith("S_")}
           json.dump(stages, open(sys.argv[1], "w"), indent=1, sort_keys=True)
           print(", ".join(f"{k} {v}" for k, v in sorted(stages.items())))
           EOF
@@ -587,12 +596,15 @@ jobs:
         id: parse
         if: success() || failure()
         timeout-minutes: 120
+        env:
+          PARSE_ENV: ${{ inputs.parse_env }}
         run: |
           mapfile -t common < "$RUNNER_TEMP/docker-args"
           status=0
           docker run --name ctx-parse "${common[@]}" "$IMAGE" python3 /app/portability/parse_sample.py \
             --e2e /app/bin/e2e --models /models --repo /samples/repo --docling /samples/docling \
-            --out /out/parse --platform docker-x64 --budget-minutes 110 --cgroup > "$OUT/logs/docker-parse.log" 2>&1 || status=$?
+            --out /out/parse --platform docker-x64 --budget-minutes 110 --cgroup ${PARSE_ENV:+--extra-env $PARSE_ENV} \
+            > "$OUT/logs/docker-parse.log" 2>&1 || status=$?
           echo "parse container: OOMKilled, exit: $(docker inspect -f '{{.State.OOMKilled}}, {{.State.ExitCode}}' ctx-parse)"
           grep -E '^docker-x64: ' "$OUT/logs/docker-parse.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit $status
@@ -624,7 +636,7 @@ jobs:
         run: |
           python - "$OUT/stages.json" << 'EOF'
           import json, os, sys
-          stages = {k[2:]: v or "skipped" for k, v in os.environ.items() if k.startswith("S_")}
+          stages = {k[2:].lower(): v or "skipped" for k, v in os.environ.items() if k.startswith("S_")}
           json.dump(stages, open(sys.argv[1], "w"), indent=1, sort_keys=True)
           print(", ".join(f"{k} {v}" for k, v in sorted(stages.items())))
           EOF

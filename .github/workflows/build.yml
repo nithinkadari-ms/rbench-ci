@@ -15,6 +15,10 @@ on:
         description: "Also run the agent evaluation with a real model"
         type: boolean
         default: false
+      agent_cohere:
+        description: "In the agent evaluation, embed and rerank with real Cohere"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,7 +36,8 @@ env:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # The manual real-provider evaluations need room beyond the usual two hours.
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval) && 240 || 120 }}
     services:
       postgres:
         image: pgvector/pgvector:0.8.0-pg17
@@ -54,6 +59,12 @@ jobs:
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SRC_KEY }}
           persist-credentials: false
+
+      - name: Inputs
+        if: github.event_name == 'workflow_dispatch' && inputs.agent_cohere && !inputs.agent_eval
+        run: |
+          echo "::error::agent_cohere only changes the real-model agent evaluation; set agent_eval too"
+          exit 1
 
       - name: Runner CPU
         run: |
@@ -144,7 +155,11 @@ jobs:
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
-        run: cargo test --workspace --all-features --no-fail-fast
+        run: |
+          status=0
+          cargo test --workspace --all-features --no-fail-fast || status=1
+          cargo test -p contextual-worker --example e2e || status=1
+          exit $status
 
       - uses: taiki-e/install-action@v2
         if: success() || failure()
@@ -288,6 +303,7 @@ jobs:
           CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
+          python eval/agent/test_run_agent.py
           config="$RUNNER_TEMP/agent-eval.toml"
           {
             echo '[parser]'
@@ -315,20 +331,46 @@ jobs:
 
       - name: Agent evaluation with a real model
         if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.agent_eval
+        timeout-minutes: 90
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
           AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
           AGENT_MODEL: ${{ secrets.AGENT_MODEL }}
           AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          AGENT_TIMEOUT: "600"
+          AGENT_COHERE: ${{ inputs.agent_cohere }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
           if [ -z "$AGENT_API_KEY" ] || [ -z "$AGENT_BASE_URL" ] || [ -z "$AGENT_MODEL" ]; then
             echo "skipped: the AGENT_BASE_URL, AGENT_MODEL and AGENT_API_KEY secrets are needed" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$RUNNER_TEMP/agent-eval.toml" --mode llm --out eval-out/agent-llm
-          cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"
+          config="$RUNNER_TEMP/agent-eval.toml"
+          if [ "$AGENT_COHERE" = "true" ]; then
+            if [ -z "$COHERE_API_KEY" ]; then
+              echo "agent_cohere needs the COHERE_API_KEY secret" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            config="$RUNNER_TEMP/agent-eval-cohere.toml"
+            {
+              echo '[parser]'
+              echo "models_dir = \"$GITHUB_WORKSPACE/.models\""
+              echo '[storage]'
+              echo 'postgres_url_env = "CONTEXTUAL_TEST_POSTGRES_URL"'
+              echo "blob_dir = \"$RUNNER_TEMP/agent-blobs-cohere\""
+            } > "$config"
+            echo "embedding and rerank: Cohere (production defaults)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          # Any question ending in an error (wrong model name, rejected key, protocol problem) fails
+          # the step; wrong answers are measured, not gated.
+          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$config" --mode llm --out eval-out/agent-llm --max-errors 0
+
+      - name: Agent evaluation with a real model (report)
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.agent_eval
+        run: |
+          if [ -f eval-out/agent-llm/agent-report.md ]; then cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Parse corpus evaluation
         if: success() || failure()
@@ -351,6 +393,7 @@ jobs:
 
       - name: Retrieval evaluation with Cohere
         if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.cohere_eval
+        timeout-minutes: 100
         env:
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           CONTEXTUAL_EVAL_PROVIDERS: cohere
@@ -362,13 +405,20 @@ jobs:
             echo "skipped: the COHERE_API_KEY secret is not set" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          cargo test -p contextual-worker --test retrieval_eval -- --nocapture
-          cargo test -p contextual-worker --test corpus -- --nocapture
+          # Provider errors fail the tests after their reports are written; both tests always run.
+          status=0
+          cargo test -p contextual-worker --test retrieval_eval -- --nocapture || status=1
+          cargo test -p contextual-worker --test corpus -- --nocapture || status=1
+          exit $status
+
+      - name: Retrieval evaluation with Cohere (report)
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.cohere_eval
+        run: |
           if [ -f eval-out/cohere/retrieval-report.md ]; then cat eval-out/cohere/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f eval-out/cohere/parse-report.md ]; then cat eval-out/cohere/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Encrypt artifact eval-out
-        if: success() || failure()
+        if: always()
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -377,7 +427,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: success() || failure()
+        if: always()
         with:
           name: eval-out
           path: ${{ runner.temp }}/eval-out.tgz.enc

@@ -1,0 +1,418 @@
+name: rehearsal
+
+# Rehearsal of build.yml's real-provider steps ("Retrieval evaluation with Cohere" and "Agent
+# evaluation with a real model") with open stand-ins, so the real run needs only the secrets.
+# - cohere: the harness's own Cohere clients (contextual-cohere) with the production settings
+#   (embed-v4.0 at 1536 dimensions, rerank-v3.5, retries, batching) talk to a Cohere-shaped
+#   stand-in (eval/e2e/provider_server.py's open models behind Cohere's request checks, with
+#   transient faults and two error-path probes); the same tests as build.yml run.
+# - agent: eval/agent/run_agent.py's OpenAI-compatible client talks to llama.cpp's server
+#   (MIT; Qwen2.5 Instruct GGUF, Apache-2.0, run with --jinja for tool calls) through a proxy that
+#   flags anything the Claude API's OpenAI-compatible endpoint would reject.
+# Logs and the step summary carry aggregates only; everything else leaves the runner AES-encrypted.
+# Real Cohere and Anthropic hosts resolve to 127.0.0.1 inside the jobs, so no real API is called.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or full commit SHA of the source repository"
+        required: true
+        type: string
+      cohere:
+        description: "Retrieval evaluation through the Cohere clients (stand-in server)"
+        type: boolean
+        default: true
+      cohere_faults:
+        description: "Stand-in answers about 6% of first attempts with 429/503 (the client must retry)"
+        type: boolean
+        default: true
+      cohere_probes:
+        description: "Error-path probes: revoked key (401, no retry) and an always-503 server with Retry-After 2 s (retries, then give up)"
+        type: boolean
+        default: true
+      agent:
+        description: "Agent evaluation through run_agent.py's OpenAI-compatible client (llama.cpp stand-in)"
+        type: boolean
+        default: true
+      agent_llm:
+        description: "Stand-in model (both Apache-2.0; 7B is several times slower)"
+        type: choice
+        options: [qwen2.5-1.5b, qwen2.5-7b]
+        default: qwen2.5-1.5b
+      agent_providers:
+        description: "Embedding and rerank in the agent run: fake (as build.yml) or the Cohere stand-in"
+        type: choice
+        options: [fake, cohere-standin]
+        default: fake
+      agent_faults:
+        description: "Proxy answers about 10% of first attempts with 429/529 (run_agent.py has no retry today)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rehearsal-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  OUT: /home/runner/rehearsal-out
+
+jobs:
+  cohere:
+    if: inputs.cohere
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+
+      - name: Source commit
+        run: echo "source commit $(git -C src rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          cache-on-failure: true
+
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: e2e-models-${{ hashFiles('src/models/manifest.json') }}
+
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py
+
+      - name: Test config reads CONTEXTUAL__ variables
+        working-directory: src
+        run: |
+          # Since branch `providers` retrieval_eval.rs and corpus.rs load Config::from_environment
+          # and this step changes nothing. For an older ref it makes the same change in the runner
+          # only (never committed), so providers.*.base_url can point at the stand-in.
+          for f in crates/contextual-worker/tests/retrieval_eval.rs crates/contextual-worker/tests/corpus.rs; do
+            sed -i 's/let mut config = Config::default();/let mut config = Config::from_environment(None).expect("config from CONTEXTUAL__ variables");/' "$f"
+            if ! grep -q 'Config::from_environment(None)' "$f"; then
+              echo "::error::$f does not load CONTEXTUAL__ overrides; the stand-in URL cannot be set"
+              exit 1
+            fi
+          done
+          echo "test config loads CONTEXTUAL__ overrides"
+
+      - name: Build tests
+        working-directory: src
+        run: |
+          # Compiler messages quote source lines, so they go to the encrypted artifact only.
+          mkdir -p "$OUT"
+          if ! cargo test -p contextual-worker --test retrieval_eval --test corpus --no-run > "$OUT/build.log" 2>&1; then
+            echo "::error::build failed ($(grep -c '^error' "$OUT/build.log") errors; see build.log in the artifact)"
+            exit 1
+          fi
+          echo "tests built ($(grep -c '^warning' "$OUT/build.log") warnings)"
+
+      - name: Corpus
+        run: |
+          git clone --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
+          git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx html md csv rtf odf doc xls ppt epub tiff webp email latex asciidoc jats mhtml pages numbers keynote; do printf 'tests/data/%s/sources ' "$f"; done)
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fastembed
+          key: rehearsal-fastembed-0.5.1-bge-small-en-v1.5-ms-marco-minilm-l6-v2
+
+      - name: Cohere stand-in
+        env:
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed
+          STANDIN_FAULTS: ${{ inputs.cohere_faults && '429:0.04,503:0.02' || '' }}
+        run: |
+          mkdir -p "$OUT"
+          echo "127.0.0.1 api.cohere.com api.cohere.ai" | sudo tee -a /etc/hosts > /dev/null
+          python3 -m venv "$RUNNER_TEMP/standin"
+          "$RUNNER_TEMP/standin/bin/pip" install --quiet fastembed==0.5.1
+          nohup "$RUNNER_TEMP/standin/bin/python" -I eval/rehearsal/cohere_standin.py --port 8977 --e2e eval/e2e --stats "$OUT/cohere-standin.json" > "$OUT/cohere-standin.log" 2>&1 &
+          for i in $(seq 1 120); do curl -sf http://127.0.0.1:8977/ > /dev/null && break; sleep 5; done
+          curl -sf http://127.0.0.1:8977/ > /dev/null || { echo "::error::Cohere stand-in did not start"; tail -20 "$OUT/cohere-standin.log"; exit 1; }
+          echo "Cohere stand-in on 127.0.0.1:8977 (faults: ${STANDIN_FAULTS:-none})"
+
+      - name: Retrieval evaluation through the Cohere clients
+        working-directory: src
+        env:
+          COHERE_API_KEY: rehearsal-dummy-key
+          CONTEXTUAL_EVAL_PROVIDERS: cohere
+          CONTEXTUAL__PROVIDERS__EMBEDDING__BASE_URL: http://127.0.0.1:8977
+          CONTEXTUAL__PROVIDERS__RERANK__BASE_URL: http://127.0.0.1:8977
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/src/.models
+          CONTEXTUAL_EVAL_OUT: ${{ env.OUT }}/cohere
+        run: |
+          set +e
+          cargo test -p contextual-worker --test retrieval_eval -- --nocapture > "$OUT/retrieval_eval.log" 2>&1; echo $? > "$OUT/status-retrieval_eval"
+          cargo test -p contextual-worker --test corpus -- --nocapture > "$OUT/corpus.log" 2>&1; echo $? > "$OUT/status-corpus"
+          echo "retrieval_eval exit $(cat "$OUT/status-retrieval_eval"), corpus exit $(cat "$OUT/status-corpus")"
+
+      - name: Error-path probes
+        if: (success() || failure()) && inputs.cohere_probes
+        working-directory: src
+        env:
+          CONTEXTUAL_EVAL_PROVIDERS: cohere
+          CONTEXTUAL__PROVIDERS__EMBEDDING__BASE_URL: http://127.0.0.1:8977
+          CONTEXTUAL__PROVIDERS__RERANK__BASE_URL: http://127.0.0.1:8977
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/src/.models
+          # 2 retries keep the always-503 probe short: 3 attempts per call, 2 s apart (Retry-After).
+          CONTEXTUAL__PROVIDERS__EMBEDDING__MAX_RETRIES: "2"
+          CONTEXTUAL__PROVIDERS__RERANK__MAX_RETRIES: "2"
+        run: |
+          set +e
+          for probe in revoked overloaded; do
+            curl -sf -X POST -H 'Content-Type: application/json' -d "{\"phase\":\"probe_$probe\"}" http://127.0.0.1:8977/rehearsal/phase > /dev/null
+            COHERE_API_KEY="rehearsal-$probe" CONTEXTUAL_EVAL_OUT="$OUT/probe_$probe" timeout 2400 \
+              cargo test -p contextual-worker --test retrieval_eval -- --nocapture > "$OUT/probe_$probe.log" 2>&1
+            echo $? > "$OUT/status-probe_$probe"
+            echo "probe $probe: test exit $(cat "$OUT/status-probe_$probe") (a failure is expected; the summary checks the client's behaviour)"
+          done
+          curl -sf -X POST -H 'Content-Type: application/json' -d '{"phase":"done"}' http://127.0.0.1:8977/rehearsal/phase > /dev/null
+
+      - name: Summary
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          python3 -I eval/rehearsal/summarize.py cohere "$OUT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt artifact rehearsal-cohere
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "$OUT" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - -C "$OUT" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/rehearsal-cohere.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: rehearsal-cohere
+          path: ${{ runner.temp }}/rehearsal-cohere.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 3
+
+  agent:
+    if: inputs.agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env:
+          POSTGRES_USER: contextual
+          POSTGRES_PASSWORD: contextual
+          POSTGRES_DB: contextual_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contextual -d contextual_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+
+      - name: Source commit
+        run: echo "source commit $(git -C src rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          cache-on-failure: true
+
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: e2e-models-${{ hashFiles('src/models/manifest.json') }}
+
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py
+
+      - name: Worker and Python bindings
+        working-directory: src
+        run: |
+          # Compiler messages quote source lines, so they go to the encrypted artifact only.
+          mkdir -p "$OUT"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install --quiet maturin==1.8.3
+          if ! { cargo build -p contextual-worker --bin contextual-worker && maturin develop --quiet -m crates/contextual-py/Cargo.toml; } > "$OUT/build.log" 2>&1; then
+            echo "::error::build failed ($(grep -c '^error' "$OUT/build.log") errors; see build.log in the artifact)"
+            exit 1
+          fi
+          echo "worker and Python module built ($(grep -c '^warning' "$OUT/build.log") warnings)"
+
+      - name: Corpus
+        run: |
+          git clone --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
+          git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx html md csv rtf odf doc xls ppt epub tiff webp email latex asciidoc jats mhtml pages numbers keynote; do printf 'tests/data/%s/sources ' "$f"; done)
+
+      - uses: actions/cache@v4
+        if: inputs.agent_providers == 'cohere-standin'
+        with:
+          path: ${{ runner.temp }}/fastembed
+          key: rehearsal-fastembed-0.5.1-bge-small-en-v1.5-ms-marco-minilm-l6-v2
+
+      - name: Cohere stand-in
+        if: inputs.agent_providers == 'cohere-standin'
+        env:
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed
+        run: |
+          mkdir -p "$OUT"
+          echo "127.0.0.1 api.cohere.com api.cohere.ai" | sudo tee -a /etc/hosts > /dev/null
+          python3 -m venv "$RUNNER_TEMP/standin"
+          "$RUNNER_TEMP/standin/bin/pip" install --quiet fastembed==0.5.1
+          nohup "$RUNNER_TEMP/standin/bin/python" -I eval/rehearsal/cohere_standin.py --port 8977 --e2e eval/e2e --stats "$OUT/cohere-standin.json" > "$OUT/cohere-standin.log" 2>&1 &
+          for i in $(seq 1 120); do curl -sf http://127.0.0.1:8977/ > /dev/null && break; sleep 5; done
+          curl -sf http://127.0.0.1:8977/ > /dev/null || { echo "::error::Cohere stand-in did not start"; tail -20 "$OUT/cohere-standin.log"; exit 1; }
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ inputs.agent_llm == 'qwen2.5-7b' && '/home/runner/llm7' || '/home/runner/llm' }}
+          key: ${{ inputs.agent_llm == 'qwen2.5-7b' && 'rehearsal-llm-llamacpp-b6000-qwen2.5-7b-instruct-q4km' || 'e2e-llm-llamacpp-b6000-qwen2.5-1.5b-instruct-q4km' }}
+
+      - name: LLM stand-in (llama.cpp server with tool calls) and checking proxy
+        env:
+          AGENT_LLM: ${{ inputs.agent_llm }}
+          PROXY_FAULTS: ${{ inputs.agent_faults && '429:0.07,529:0.03' || '' }}
+        run: |
+          set -e
+          mkdir -p "$OUT"
+          echo "127.0.0.1 api.anthropic.com api.openai.com" | sudo tee -a /etc/hosts > /dev/null
+          if [ "$AGENT_LLM" = "qwen2.5-7b" ]; then dir=/home/runner/llm7; repo=Qwen/Qwen2.5-7B-Instruct-GGUF; else dir=/home/runner/llm; repo=Qwen/Qwen2.5-1.5B-Instruct-GGUF; fi
+          mkdir -p "$dir/bin"
+          if [ ! -x "$dir/bin/llama-server" ]; then
+            curl -sfL -o "$RUNNER_TEMP/llama.zip" https://github.com/ggml-org/llama.cpp/releases/download/b6000/llama-b6000-bin-ubuntu-x64.zip
+            unzip -q "$RUNNER_TEMP/llama.zip" -d "$RUNNER_TEMP/llama"
+            cp -r "$(dirname "$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)")"/. "$dir/bin/"
+          fi
+          if [ "$AGENT_LLM" = "qwen2.5-7b" ]; then
+            mkdir -p "$dir/gguf"
+            if ! ls "$dir"/gguf/*.gguf > /dev/null 2>&1; then
+              files=$(curl -sf "https://huggingface.co/api/models/$repo" | python3 -I -c 'import json, re, sys; print(" ".join(sorted(s["rfilename"] for s in json.load(sys.stdin)["siblings"] if re.search(r"q4_k_m(-\d{5}-of-\d{5})?\.gguf$", s["rfilename"], re.I))))')
+              test -n "$files"
+              for f in $files; do curl -sfL -o "$dir/gguf/$f" "https://huggingface.co/$repo/resolve/main/$f"; done
+            fi
+            model=$(ls "$dir"/gguf/*.gguf | sort | head -1)
+          else
+            if [ ! -s "$dir/model.gguf" ]; then
+              curl -sfL -o "$dir/model.gguf" https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf
+            fi
+            model="$dir/model.gguf"
+          fi
+          echo "stand-in model $AGENT_LLM: $(sha256sum "$model" | cut -c1-16)… $(du -sh "$dir" | cut -f1)"
+          LD_LIBRARY_PATH="$dir/bin:${LD_LIBRARY_PATH:-}" nohup "$dir/bin/llama-server" -m "$model" --jinja -c 32768 -np 1 -t "$(nproc)" --temp 0 --host 127.0.0.1 --port 8978 > "$OUT/llama.log" 2>&1 &
+          for i in $(seq 1 120); do curl -sf http://127.0.0.1:8978/health > /dev/null && break; sleep 5; done
+          curl -sf http://127.0.0.1:8978/health > /dev/null || { echo "::error::llama-server did not start"; tail -20 "$OUT/llama.log"; exit 1; }
+          nohup python3 -I eval/rehearsal/agent_proxy.py --port 8979 --upstream http://127.0.0.1:8978 --stats "$OUT/agent-proxy.json" > "$OUT/agent-proxy.log" 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8979/ > /dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:8979/ > /dev/null || { echo "::error::proxy did not start"; exit 1; }
+          echo "llama-server on 127.0.0.1:8978 behind the checking proxy on 127.0.0.1:8979 (faults: ${PROXY_FAULTS:-none})"
+
+      - name: Agent evaluation through the OpenAI-compatible client
+        working-directory: src
+        env:
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
+          AGENT_PROVIDERS: ${{ inputs.agent_providers }}
+          AGENT_LLM: ${{ inputs.agent_llm }}
+          COHERE_API_KEY: rehearsal-dummy-key
+        run: |
+          set +e
+          . "$RUNNER_TEMP/venv/bin/activate"
+          config="$RUNNER_TEMP/agent-eval.toml"
+          {
+            echo '[parser]'
+            echo "models_dir = \"$GITHUB_WORKSPACE/src/.models\""
+            echo '[storage]'
+            echo 'postgres_url_env = "CONTEXTUAL_TEST_POSTGRES_URL"'
+            echo "blob_dir = \"$RUNNER_TEMP/agent-blobs\""
+            if [ "$AGENT_PROVIDERS" = "cohere-standin" ]; then
+              echo '[providers.embedding]'
+              echo 'provider = "cohere"'
+              echo 'base_url = "http://127.0.0.1:8977"'
+              echo '[providers.rerank]'
+              echo 'provider = "cohere"'
+              echo 'base_url = "http://127.0.0.1:8977"'
+            else
+              echo '[providers.embedding]'
+              echo 'provider = "fake"'
+              echo 'dimensions = 64'
+              echo '[providers.rerank]'
+              echo 'provider = "fake"'
+            fi
+          } > "$config"
+          worker="$GITHUB_WORKSPACE/src/target/debug/contextual-worker"
+          python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode scripted --out "$OUT/agent-scripted" --min-accuracy 1.0 > "$OUT/agent-scripted.log" 2>&1
+          echo $? > "$OUT/status-agent-scripted"
+          AGENT_BASE_URL=http://127.0.0.1:8979/v1 AGENT_MODEL="$AGENT_LLM-instruct-q4_k_m" AGENT_API_KEY=rehearsal-dummy-key AGENT_TIMEOUT=900 \
+            python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode llm --out "$OUT/agent-llm" > "$OUT/agent-llm.log" 2>&1
+          echo $? > "$OUT/status-agent-llm"
+          echo "scripted exit $(cat "$OUT/status-agent-scripted"), llm exit $(cat "$OUT/status-agent-llm")"
+
+      - name: Summary
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          python3 -I eval/rehearsal/summarize.py agent "$OUT" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -s "$OUT/cohere-standin.json" ]; then
+            python3 -I -c 'import json, sys; s = json.load(open(sys.argv[1])).get("main") or {}; print("Cohere stand-in during the agent run: embed %s requests, rerank %s requests, rejected %s, status %s" % ((s.get("embed") or {}).get("requests"), (s.get("rerank") or {}).get("requests"), json.dumps(s.get("rejected")), json.dumps(s.get("status"))))' "$OUT/cohere-standin.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Encrypt artifact rehearsal-agent
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "$OUT" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - -C "$OUT" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/rehearsal-agent.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: rehearsal-agent
+          path: ${{ runner.temp }}/rehearsal-agent.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 3

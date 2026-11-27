@@ -1,0 +1,168 @@
+name: office-scan
+
+# Tester round 4: the Word/PowerPoint hidden-text check of two source refs over the same real
+# files (OCB DOCX/PPTX from the e2e office cache, docling.rs v2.84.0 test DOCX/PPTX), with the
+# pages/slides that hold colour-judged findings rendered for a pixel review. Internal
+# measurement only: the files, findings and images leave the runner only AES-encrypted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      before:
+        description: "Source ref with the check before"
+        required: true
+        default: "b60ff49"
+        type: string
+      after:
+        description: "Source ref with the check after"
+        required: true
+        default: "tester-4"
+        type: string
+      data_version:
+        description: "Salt of the e2e data caches"
+        required: true
+        default: "v1"
+        type: string
+      max_renders:
+        description: "Most page/slide images to render"
+        required: true
+        default: "200"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  E2E_MODE: full
+  E2E_DATA: /home/runner/e2e-data
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.after }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src-after
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.before }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src-before
+      - name: Toolchain
+        working-directory: src-after
+        run: rustup toolchain install && rustc --version
+      - id: data
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/e2e-data/office
+          key: e2e-data-office-full-${{ inputs.data_version }}
+      - name: Office files (when the e2e cache is gone)
+        if: steps.data.outputs.cache-hit != 'true'
+        run: |
+          pip install --quiet -r eval/e2e/requirements.txt
+          python -I eval/e2e/data.py office
+      - name: docling.rs test files
+        run: |
+          git clone -q --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
+          git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set tests/data/docx/sources tests/data/pptx/sources
+      - id: renderers
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+      - name: Build both checks
+        run: |
+          set -e
+          # The scanner only calls trust::office::findings, whose signature is the same in both refs.
+          cp src-after/crates/contextual-worker/examples/office_scan.rs src-before/crates/contextual-worker/examples/
+          for t in before after; do
+            cargo build --release -q -p contextual-worker --example office_scan --manifest-path "src-$t/Cargo.toml"
+          done
+      - name: Scan
+        run: |
+          set -e
+          out="$RUNNER_TEMP/scan"
+          mkdir -p "$out"
+          for t in before after; do
+            "src-$t/target/release/examples/office_scan" "$E2E_DATA/office/files" "$RUNNER_TEMP/docling.rs/tests/data" > "$out/$t.jsonl"
+          done
+          python3 - "$out" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, json, sys
+          out = sys.argv[1]
+          for t in ("before", "after"):
+              rows = [json.loads(l) for l in open(f"{out}/{t}.jsonl")]
+              files = len(rows)
+              errors = sum(1 for r in rows if "error" in r)
+              flagged = sum(1 for r in rows if r.get("spans"))
+              reasons = collections.Counter(s["reason"] for r in rows for s in r.get("spans", []))
+              print(f"{t}: {files} files, {errors} unreadable, {flagged} with findings, {dict(reasons)}")
+          EOF
+      - name: Render pages and slides with colour findings
+        if: steps.renderers.outputs.cache-hit == 'true'
+        env:
+          MAX_RENDERS: ${{ inputs.max_renders }}
+        run: |
+          out="$RUNNER_TEMP/scan"
+          python3 - "$out" "$RUNNER_TEMP/renderers" <<'EOF'
+          import json, os, shutil, subprocess, sys
+          out, tools = sys.argv[1], sys.argv[2]
+          limit = int(os.environ["MAX_RENDERS"])
+          wanted = {}
+          for t in ("before", "after"):
+              for line in open(f"{out}/{t}.jsonl"):
+                  r = json.loads(line)
+                  pages = wanted.setdefault(r["file"], set())
+                  for s in r.get("spans", []):
+                      if s["colour"]:
+                          pages.add(s["page"] or 0)
+          wanted = {f: p for f, p in wanted.items() if p}
+          os.makedirs(f"{out}/files", exist_ok=True)
+          os.makedirs(f"{out}/images", exist_ok=True)
+          index, done = [], 0
+          for n, (f, pages) in enumerate(sorted(wanted.items())):
+              ext = f.rsplit(".", 1)[-1].lower()
+              key = "f%03d" % n
+              shutil.copy(f, f"{out}/files/{key}.{ext}")
+              targets = sorted(p for p in pages if p) if ext.startswith("ppt") else [1, 2, 3]
+              for p in targets:
+                  if done >= limit:
+                      break
+                  png = f"{out}/images/{key}-{p}.png"
+                  if ext.startswith("ppt"):
+                      cmd = [f"{tools}/deckcraft-cli", "render", f, "--slide", str(p - 1), "--scale", "1", png]
+                  else:
+                      cmd = [f"{tools}/wordcraft-cli", "render", f, png, "--page", str(p), "--scale", "1"]
+                  try:
+                      ok = subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0
+                  except subprocess.TimeoutExpired:
+                      ok = False
+                  done += ok
+              index.append({"key": key, "file": f, "pages": sorted(pages)})
+          json.dump(index, open(f"{out}/index.json", "w"), indent=1)
+          print("files with colour findings", len(wanted), "images", done)
+          EOF
+      - name: Encrypt
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          tar czf - -C "$RUNNER_TEMP" scan | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/office-scan.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: office-scan
+          path: ${{ runner.temp }}/office-scan.tgz.enc
+          retention-days: 7

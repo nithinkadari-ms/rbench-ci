@@ -36,7 +36,8 @@ env:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # The manual real-provider evaluations need room beyond the usual two hours.
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval) && 240 || 120 }}
     services:
       postgres:
         image: pgvector/pgvector:0.8.0-pg17
@@ -58,6 +59,12 @@ jobs:
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SRC_KEY }}
           persist-credentials: false
+
+      - name: Inputs
+        if: github.event_name == 'workflow_dispatch' && inputs.agent_cohere && !inputs.agent_eval
+        run: |
+          echo "::error::agent_cohere only changes the real-model agent evaluation; set agent_eval too"
+          exit 1
 
       - name: Runner CPU
         run: |
@@ -324,6 +331,7 @@ jobs:
 
       - name: Agent evaluation with a real model
         if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.agent_eval
+        timeout-minutes: 90
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
@@ -355,8 +363,14 @@ jobs:
             } > "$config"
             echo "embedding and rerank: Cohere (production defaults)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
-          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$config" --mode llm --out eval-out/agent-llm
-          cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"
+          # Any question ending in an error (wrong model name, rejected key, protocol problem) fails
+          # the step; wrong answers are measured, not gated.
+          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$config" --mode llm --out eval-out/agent-llm --max-errors 0
+
+      - name: Agent evaluation with a real model (report)
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.agent_eval
+        run: |
+          if [ -f eval-out/agent-llm/agent-report.md ]; then cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - name: Parse corpus evaluation
         if: success() || failure()
@@ -379,6 +393,7 @@ jobs:
 
       - name: Retrieval evaluation with Cohere
         if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.cohere_eval
+        timeout-minutes: 100
         env:
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           CONTEXTUAL_EVAL_PROVIDERS: cohere
@@ -394,12 +409,16 @@ jobs:
           status=0
           cargo test -p contextual-worker --test retrieval_eval -- --nocapture || status=1
           cargo test -p contextual-worker --test corpus -- --nocapture || status=1
-          if [ -f eval-out/cohere/retrieval-report.md ]; then cat eval-out/cohere/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
-          if [ -f eval-out/cohere/parse-report.md ]; then cat eval-out/cohere/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           exit $status
 
+      - name: Retrieval evaluation with Cohere (report)
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.cohere_eval
+        run: |
+          if [ -f eval-out/cohere/retrieval-report.md ]; then cat eval-out/cohere/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f eval-out/cohere/parse-report.md ]; then cat eval-out/cohere/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+
       - name: Encrypt artifact eval-out
-        if: success() || failure()
+        if: always()
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -408,7 +427,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: success() || failure()
+        if: always()
         with:
           name: eval-out
           path: ${{ runner.temp }}/eval-out.tgz.enc

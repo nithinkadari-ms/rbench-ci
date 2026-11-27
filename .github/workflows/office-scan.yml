@@ -11,7 +11,7 @@ on:
       before:
         description: "Source ref with the check before"
         required: true
-        default: "b60ff49"
+        default: "b60ff49bd743633fa8b6d2c7de869cd2d0ad8984"
         type: string
       after:
         description: "Source ref with the check after"

@@ -70,14 +70,18 @@ LICENCES = {
 }
 LONGDOC_PAGES = (40, 100)
 PAGE_CAP = 40
+MAX_FILE_BYTES = 104857600
 VIDORE_PAGES = 30
 VIDORE_DOCS = 4
 VIDORE_CORPORA = ["vidore_v3_finance_en", "vidore_v3_hr", "vidore_v3_industrial", "vidore_v3_pharmaceuticals",
                   "vidore_v3_finance_fr", "vidore_v3_energy"]
 
+CROSS_PAGES = 40
 OUT = None
 STAGE = 1
 CHATS, QUESTIONS, STATS = [], [], collections.Counter()
+SHORTFALL = {}  # (source, type) -> questions the source could not supply (a backup source takes them)
+TAT_USED = set()
 
 
 def held(set_name, key):
@@ -332,6 +336,7 @@ def tatdqa(quota):
                     return dict(g, grading="number", number=dict(value=items[0].replace("$", "").replace(",", "").strip("() %"), scale=scale), answers=items)
                 return dict(g, grading="text", answers=items)
             qs = sorted(doc["questions"], key=lambda q: C.h("tq:" + q["uid"]))
+            TAT_USED.add(uid)
             if need.get("followup", 0) > 0 and len(qs) >= 3:
                 chat, _ = add_chat("tatdqa", uid, [(name, z.read(pdfs[0]))])
                 add_q("followup", "tatdqa", chat, [turn(q["question"], **gold(q)) for q in qs[:3]], uid)
@@ -414,6 +419,7 @@ def vidore(quota):
     need = dict(quota)
     pools = collections.defaultdict(list)
     chats = {}
+    cross = []
     for corpus in VIDORE_CORPORA:
         base = f"datasets/vidore/{corpus}"
 
@@ -441,6 +447,17 @@ def vidore(quota):
                 rel[q["query_id"]].append(where[q["corpus_id"]])
                 for c in q.get("content_type") or []:
                     qcontent[q["query_id"]].add(str(c).lower())
+        if "fr" not in corpus and "energy" not in corpus:
+            for q in queries:
+                rs = rel.get(q["query_id"], [])
+                dset = sorted({d for d, _ in rs})
+                if not 2 <= len(dset) <= 3 or not q.get("answer") or not held("vidore", f"{corpus}_{q['query_id']}"):
+                    continue
+                if (q.get("language") or "english").lower() != "english" or any(p > CROSS_PAGES for _, p in rs):
+                    continue
+                if not stage_ok(corpus + ":pair:" + "|".join(dset), mod=2):
+                    continue
+                cross.append((C.h("vx:" + corpus + str(q["query_id"])), corpus, q, rs, dset, {d: docs[d] for d in dset}))
         ok_docs = {d for d in docs if stage_ok(corpus + ":" + d, mod=2)}
         eligible = []
         for q in queries:
@@ -497,6 +514,49 @@ def vidore(quota):
                 pools["list_all"].append(item)
             elif "chart" in content:
                 pools["charts"].append(item)
+    # Multi-document questions: chats holding exactly the documents a question's pages are in.
+    by_c = collections.defaultdict(list)
+    for item in sorted(cross, key=lambda x: x[0]):
+        by_c[item[1]].append(item)
+    picked, i = [], 0
+    while len(picked) < need.get("multi_doc", 0) and any(by_c.values()):
+        c = sorted(by_c)[i % len(by_c)]
+        if by_c[c]:
+            picked.append(by_c[c].pop(0))
+        i += 1
+    groups = collections.defaultdict(list)
+    for item in picked:
+        groups[(item[1], tuple(item[4]))].append(item)
+    for (corpus, dset), items in sorted(groups.items()):
+        files = []
+        for d in dset:
+            meta = items[0][5][d]
+            try:
+                src = hf_hub_download(f"vidore/{corpus}", "pdfs/" + meta["file_name"], repo_type="dataset",
+                                      local_dir=os.path.join(OUT, "_vd"))
+            except Exception:
+                break
+            pdf = pdfium.PdfDocument(src)
+            n = min(len(pdf), CROSS_PAGES)
+            new = pdfium.PdfDocument.new()
+            new.import_pages(pdf, list(range(n)))
+            buf = io.BytesIO()
+            new.save(buf)
+            new.close()
+            pdf.close()
+            os.remove(src)
+            files.append((d, safe(meta["file_name"]), buf.getvalue()))
+        if len(files) != len(dset):
+            continue
+        chat, names = add_chat("vidore", corpus + ":" + "|".join(dset), [(n, b) for _, n, b in files])
+        name_of = {d: n for (d, _, _), n in zip(files, names)}
+        for _, _, q, rs, _, _ in items:
+            types = " ".join(str(t).lower() for t in q.get("query_types") or [])
+            g = dict(grading="judge", answers=[q["answer"]], pages=[[name_of[d], p] for d, p in sorted(set(rs))],
+                     files=sorted(name_of.values()), notes=f"query types {types or '-'}; evidence in {len(dset)} documents")
+            add_q("multi_doc", "vidore", chat, [turn(q["query"], **g)], f"{corpus}_{q['query_id']}")
+            need["multi_doc"] -= 1
+    C.log("vidore cross-document pool", len(cross), "picked", sum(len(v) for v in groups.values()))
     for qtype in ("multi_doc", "list_all", "charts", "multilingual"):
         # Round-robin over corpora so one corpus does not fill a type.
         by_c = collections.defaultdict(list)
@@ -518,6 +578,9 @@ def vidore(quota):
         CHATS.remove(c)
         shutil.rmtree(os.path.join(OUT, "files", c["chat"]), ignore_errors=True)
     shutil.rmtree(os.path.join(OUT, "_vd"), ignore_errors=True)
+    for k, v in need.items():
+        if v > 0:
+            SHORTFALL[("vidore", k)] = v
     C.log("vidore unfilled", {k: v for k, v in need.items() if v > 0})
 
 
@@ -580,7 +643,9 @@ def ocb(quota):
             if primary in seen:
                 continue
             files = [(ref, fetch(ref)) for ref in refs]
-            if any(b is None for _, b in files):
+            # Files over the harness's documented upload limit (limits.max_file_bytes, 100 MiB) are
+            # rejected by design; they would measure the limit, not the harness.
+            if any(b is None or len(b) > MAX_FILE_BYTES for _, b in files):
                 continue
             seen.add(primary)
             chat, names = add_chat("ocb", "|".join(refs) + "|" + qtype, files)
@@ -588,6 +653,9 @@ def ocb(quota):
                                             notes=f"OCB track {r.get('track')}; feature {r.get('feature')}")], primary + r["question"][:40])
             need[qtype] -= 1
     shutil.rmtree(raw, ignore_errors=True)
+    for k, v in need.items():
+        if v > 0:
+            SHORTFALL[("ocb", k)] = v
     C.log("ocb unfilled", {k: v for k, v in need.items() if v > 0})
 
 
@@ -854,8 +922,72 @@ def traps(quota):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-SOURCES = dict(traps=traps, chartqa=chartqa, cord=cord, docvqa=docvqa, infovqa=infovqa, tatdqa=tatdqa, cuad=cuad,
-               qasper=qasper, ocb=ocb, longdoc=longdoc, vidore=vidore, dude=dude)
+def tat_gold(q, blocks, name):
+    ev = []
+    for bm in q.get("block_mapping") or []:
+        for b in bm:
+            if blocks.get(b):
+                ev.append(blocks[b])
+    ans, kind, scale = q.get("answer"), q.get("answer_type"), q.get("scale") or ""
+    g = dict(evidence=ev, files=[name])
+    if kind in ("arithmetic", "count") and not isinstance(ans, list):
+        return dict(g, grading="number", number=dict(value=str(ans), scale=scale), answers=[f"{ans} {scale}".strip()])
+    items = [str(x) for x in (ans if isinstance(ans, list) else [ans])]
+    return dict(g, grading="set" if len(items) > 1 else "text", items=items, answers=["; ".join(items)])
+
+
+def tatpairs(quota):
+    """Two-report chats (backup for multi-document questions): one question about each report,
+    asked together; the agent must keep the reports apart."""
+    n = quota.get("multi_doc", 0)
+    if n <= 0:
+        return
+    gold_raw = C.http_get(D.TAT + "tatdqa_dataset_test_gold.json", timeout=120).json()
+    zp = C.http_get(D.TAT + "tatdqa_docs_test.zip", os.path.join(OUT, "_tat.zip"))
+    docs = [d for d in sorted(gold_raw, key=lambda x: C.h("evid:tatpair:" + x["doc"]["uid"]))
+            if d["doc"]["uid"] not in TAT_USED and held("tatdqa", "tat_" + C.h(d["doc"]["uid"])[:14])
+            and stage_ok("tat_" + C.h(d["doc"]["uid"])[:14])]
+    taken = 0
+    with zipfile.ZipFile(zp) as z:
+        names = z.namelist()
+        ready = []
+        for doc in docs:
+            if taken >= n:
+                break
+            uid = doc["doc"]["uid"]
+            pdfs = [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".pdf")]
+            qs = [q for q in sorted(doc["questions"], key=lambda q: C.h("tp:" + q["uid"])) if q.get("answer_type") in ("arithmetic", "span")]
+            if not pdfs or not qs:
+                continue
+            blocks = {}
+            for jn in [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".json")]:
+                try:
+                    D.ocr_blocks(json.loads(z.read(jn).decode("utf-8")), blocks)
+                except Exception:
+                    pass
+            ready.append((uid, z.read(pdfs[0]), qs[0], blocks))
+            if len(ready) == 2:
+                (ua, da, qa, ba), (ub, db, qb, bb) = ready
+                ready = []
+                na, nb = safe(f"annual_report_{ua[:8]}.pdf"), safe(f"annual_report_{ub[:8]}.pdf")
+                chat, fnames = add_chat("tatpairs", ua + ub, [(na, da), (nb, db)])
+                ga, gb = tat_gold(qa, ba, fnames[0]), tat_gold(qb, bb, fnames[1])
+                question = (f"This chat has two annual reports, {fnames[0]} and {fnames[1]}. "
+                            f"For {fnames[0]}: {qa['question']} For {fnames[1]}: {qb['question']} "
+                            "Answer both, naming the report each answer comes from.")
+                add_q("multi_doc", "tatpairs", chat, [turn(question, grading="multi", parts=[ga, gb],
+                                                           answers=[f"{fnames[0]}: {ga['answers'][0]}", f"{fnames[1]}: {gb['answers'][0]}"],
+                                                           evidence=ga["evidence"] + gb["evidence"], files=fnames,
+                                                           notes="two questions, one per report; both answers are required")], ua + ub)
+                taken += 1
+    os.remove(zp)
+    C.log("tatpairs taken", taken, "of", n)
+
+
+SOURCES = dict(traps=traps, chartqa=chartqa, cord=cord, docvqa=docvqa, tatdqa=tatdqa, cuad=cuad, qasper=qasper, ocb=ocb,
+               infovqa=infovqa, longdoc=longdoc, vidore=vidore, tatpairs=tatpairs, dude=dude)
+LICENCES["tatpairs"] = ("TAT-DQA (test, held-out documents, two reports per chat)", "CC BY 4.0", "HF next-tat/TAT-DQA")
+BACKUP = {("ocb", "slides_visual"): "infovqa", ("vidore", "multi_doc"): "tatpairs"}
 
 
 def main():
@@ -884,11 +1016,17 @@ def main():
     C.log("plan", json.dumps(want, sort_keys=True))
     failed = []
     for src, fn in SOURCES.items():
-        if src in want:
+        quota = dict(want.get(src, {}))
+        for (owner, qtype), backup in BACKUP.items():
+            if backup == src and SHORTFALL.get((owner, qtype)):
+                quota[qtype] = quota.get(qtype, 0) + SHORTFALL[(owner, qtype)]
+        if quota:
             try:
-                fn(want[src])
+                fn(quota)
             except Exception as e:  # one unavailable source must not stop the others
                 failed.append(src)
+                for qtype, k in quota.items():
+                    SHORTFALL[(src, qtype)] = k
                 C.log("SOURCE FAILED", src, type(e).__name__, str(e)[:200])
     for d in ("_hf",):
         shutil.rmtree(os.path.join(OUT, d), ignore_errors=True)

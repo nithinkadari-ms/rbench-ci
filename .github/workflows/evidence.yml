@@ -229,7 +229,7 @@ jobs:
           set -e
           python3 -m venv "$RUNNER_TEMP/venv"
           . "$RUNNER_TEMP/venv/bin/activate"
-          pip install --quiet "$RUNNER_TEMP"/bin/wheels/*.whl "$(grep -E '^anthropic==' src/eval/agent/requirements.txt)"
+          pip install --quiet pypdfium2==4.30.0 "$RUNNER_TEMP"/bin/wheels/*.whl "$(grep -E '^anthropic==' src/eval/agent/requirements.txt)"
           cfg="$RUNNER_TEMP/evid.toml"
           {
             # Production defaults except the parse time limit: a 2-vCPU runner parses about half as fast

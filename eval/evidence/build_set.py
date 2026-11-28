@@ -635,20 +635,21 @@ def ocb(quota):
             data = open(dst, "rb").read()
             return data if data[:2] == b"PK" else None
         return None
+    per_file = 1 if STAGE == 1 else 2  # stage 2 needs more questions than there are held-out files
     for qtype, pool in (("spreadsheets", sheets), ("slides_visual", slides)):
-        seen = set()
+        seen = collections.Counter()
         for _, primary, refs, r in sorted(pool, key=lambda x: x[0]):
             if need.get(qtype, 0) <= 0:
                 break
-            if primary in seen:
+            if seen[primary] >= per_file:
                 continue
             files = [(ref, fetch(ref)) for ref in refs]
             # Files over the harness's documented upload limit (limits.max_file_bytes, 100 MiB) are
             # rejected by design; they would measure the limit, not the harness.
             if any(b is None or len(b) > MAX_FILE_BYTES for _, b in files):
                 continue
-            seen.add(primary)
-            chat, names = add_chat("ocb", "|".join(refs) + "|" + qtype, files)
+            seen[primary] += 1
+            chat, names = add_chat("ocb", "|".join(refs) + "|" + qtype + "|" + r["question"][:60], files)
             add_q(qtype, "ocb", chat, [turn(r["question"], grading="judge", assertions=list(r["expected_assertions"]), files=names,
                                             notes=f"OCB track {r.get('track')}; feature {r.get('feature')}")], primary + r["question"][:40])
             need[qtype] -= 1
@@ -987,7 +988,8 @@ def tatpairs(quota):
 SOURCES = dict(traps=traps, chartqa=chartqa, cord=cord, docvqa=docvqa, tatdqa=tatdqa, cuad=cuad, qasper=qasper, ocb=ocb,
                infovqa=infovqa, longdoc=longdoc, vidore=vidore, tatpairs=tatpairs, dude=dude)
 LICENCES["tatpairs"] = ("TAT-DQA (test, held-out documents, two reports per chat)", "CC BY 4.0", "HF next-tat/TAT-DQA")
-BACKUP = {("ocb", "slides_visual"): "infovqa", ("vidore", "multi_doc"): "tatpairs"}
+BACKUP = {("ocb", "slides_visual"): "infovqa", ("vidore", "multi_doc"): "tatpairs", ("vidore", "list_all"): "dude",
+          ("ocb", "spreadsheets"): None}
 
 
 def main():
@@ -1018,7 +1020,7 @@ def main():
     for src, fn in SOURCES.items():
         quota = dict(want.get(src, {}))
         for (owner, qtype), backup in BACKUP.items():
-            if backup == src and SHORTFALL.get((owner, qtype)):
+            if backup and backup == src and SHORTFALL.get((owner, qtype)):
                 quota[qtype] = quota.get(qtype, 0) + SHORTFALL[(owner, qtype)]
         if quota:
             try:

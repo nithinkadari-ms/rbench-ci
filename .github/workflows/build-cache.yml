@@ -344,6 +344,7 @@ jobs:
           AGENT_MODEL: ${{ secrets.AGENT_MODEL }}
           AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
           AGENT_API: anthropic
+          AGENT_EFFORT: medium
           AGENT_TIMEOUT: "600"
           AGENT_COHERE: ${{ inputs.agent_cohere }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}

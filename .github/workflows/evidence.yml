@@ -1,0 +1,339 @@
+name: evidence
+
+# Evidence test: the real harness (worker, Postgres, Cohere) with real Claude on a question set built
+# from data never used for tuning (eval/evidence/build_set.py), graded by Claude Fable 5.2 with a
+# Claude Opus 5.5 cross-check (Contextual eval/evidence/grade.py).
+# Spend: run_evidence.py stops each shard at sonnet_cap / shards; grade.py stops grading once the
+# run's Anthropic total reaches total_cap. Logs and the step summary carry aggregates only;
+# everything else leaves the runner AES-encrypted (secrets.ARTIFACT_KEY).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository"
+        required: true
+        default: evidence
+        type: string
+      select:
+        description: "smoke = two questions per type (one follow-up chat); rest = all but the smoke questions; all; grade = only grade grade_runs"
+        required: true
+        default: smoke
+        type: choice
+        options: [smoke, rest, all, grade]
+      types:
+        description: "Empty = stage 1 (discovery set, ~13 per type); a comma list of case types = stage 2 (n per type, other documents)"
+        required: false
+        default: ""
+        type: string
+      n:
+        description: "Stage 2: questions per listed type"
+        required: false
+        default: "75"
+        type: string
+      shards:
+        description: "Parallel run jobs"
+        required: true
+        default: "2"
+        type: string
+      sonnet_cap:
+        description: "Hard stop for the agent's Claude spend in USD, split evenly over the shards"
+        required: true
+        default: "5"
+        type: string
+      total_cap:
+        description: "Hard stop for all Anthropic spend of this run in USD (agent + grading)"
+        required: true
+        default: "30"
+        type: string
+      bin_run:
+        description: "Reuse the evid-bin artifact of this earlier run (skip the build)"
+        required: false
+        default: ""
+        type: string
+      data_run:
+        description: "Reuse the evid-data artifact of this earlier run (skip the data job)"
+        required: false
+        default: ""
+        type: string
+      grade_runs:
+        description: "Grade the evid-run-* artifacts of these earlier runs too, space-separated (with select = grade: only these)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  EVID: /home/runner/evid
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+      cap: ${{ steps.p.outputs.cap }}
+    steps:
+      - id: p
+        env:
+          SHARDS: ${{ inputs.shards }}
+          CAP: ${{ inputs.sonnet_cap }}
+          TOTAL: ${{ inputs.total_cap }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          n = max(1, int(os.environ["SHARDS"]))
+          cap, total = float(os.environ["CAP"]), float(os.environ["TOTAL"])
+          assert 0 < cap <= total, "sonnet_cap must be positive and at most total_cap"
+          print("shards=" + json.dumps(list(range(n))))
+          print("cap=%.4f" % (cap / n))
+          EOF
+          cat "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: inputs.bin_run == '' && inputs.select != 'grade'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version && git rev-parse HEAD
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          cache-on-failure: true
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Build
+        working-directory: src
+        run: |
+          cargo build --release -p contextual-worker --bin contextual-worker
+          pip install --quiet maturin==1.8.3
+          maturin build --release --compatibility linux -m crates/contextual-py/Cargo.toml -o "$RUNNER_TEMP/bin/wheels"
+      - name: Package
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          cp src/target/release/contextual-worker "$RUNNER_TEMP/bin/"
+          find src/target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp {} "$RUNNER_TEMP/bin/" \;
+          git -C src rev-parse HEAD > "$RUNNER_TEMP/bin/commit.txt"
+          ls -la "$RUNNER_TEMP/bin" "$RUNNER_TEMP/bin/wheels" | awk '{print $5, $9}'
+          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/evid-bin.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evid-bin
+          path: ${{ runner.temp }}/evid-bin.tgz.enc
+          retention-days: 7
+
+  data:
+    needs: plan
+    if: inputs.data_run == '' && inputs.select != 'grade'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Build the question set
+        env:
+          E2E_MODE: full
+        run: |
+          pip install --quiet -r eval/e2e/requirements.txt Pillow==10.4.0 python-docx==1.1.2 python-pptx==1.0.2
+          python -I eval/evidence/build_set.py "$EVID" --stage "${{ inputs.types != '' && '2' || '1' }}" --types "${{ inputs.types }}" --n "${{ inputs.n }}"
+          du -sh "$EVID"
+      - name: Encrypt
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: tar czf - -C "$EVID" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/evid-data.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evid-data
+          path: ${{ runner.temp }}/evid-data.tgz.enc
+          retention-days: 5
+
+  run:
+    needs: [plan, build, data]
+    if: ${{ !cancelled() && inputs.select != 'grade' && needs.build.result != 'failure' && needs.data.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env:
+          POSTGRES_USER: contextual
+          POSTGRES_PASSWORD: contextual
+          POSTGRES_DB: contextual_evid
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contextual -d contextual_evid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          bin_run="${{ inputs.bin_run }}"; data_run="${{ inputs.data_run }}"
+          gh run download "${bin_run:-${{ github.run_id }}}" -R "${{ github.repository }}" -n evid-bin -D "$RUNNER_TEMP/dl-bin"
+          gh run download "${data_run:-${{ github.run_id }}}" -R "${{ github.repository }}" -n evid-data -D "$RUNNER_TEMP/dl-data"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/dl-bin/evid-bin.tgz.enc" | tar xzf - -C "$RUNNER_TEMP"
+          mkdir -p "$EVID"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/dl-data/evid-data.tgz.enc" | tar xzf - -C "$EVID"
+          rm -rf "$RUNNER_TEMP/dl-bin" "$RUNNER_TEMP/dl-data"
+          echo "binary commit $(cat "$RUNNER_TEMP/bin/commit.txt"); source commit $(git -C src rev-parse HEAD)"
+          echo "questions $(wc -l < "$EVID/questions.jsonl"), chats $(wc -l < "$EVID/chats.jsonl")"
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: e2e-models-${{ hashFiles('src/models/manifest.json') }}
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py && du -sh .models
+      - uses: actions/cache/restore@v4
+        id: renderers
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+      - name: Environment
+        run: |
+          set -e
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install --quiet "$RUNNER_TEMP"/bin/wheels/*.whl "$(grep -E '^anthropic==' src/eval/agent/requirements.txt)"
+          cfg="$RUNNER_TEMP/evid.toml"
+          {
+            # Production defaults except the parse time limit: a 2-vCPU runner parses about half as fast
+            # as the 4-vCPU machines the 600 s default was set on; per-file times are recorded, so files
+            # over 600 s are reported separately. The 4,096 MiB worker memory cap stays as shipped.
+            echo '[limits]'
+            echo 'parse_timeout_secs = 3600'
+            echo 'ingest_stale_secs = 7200'
+            echo '[parser]'
+            echo "models_dir = \"$GITHUB_WORKSPACE/src/.models\""
+            echo '[storage]'
+            echo 'postgres_url_env = "EVID_PG_URL"'
+            echo "blob_dir = \"$RUNNER_TEMP/blobs\""
+            echo '[context]'
+            echo 'full_context_max_tokens = 1'
+            if [ -x "$RUNNER_TEMP/renderers/wordcraft-cli" ]; then
+              echo '[render]'
+              echo "docx_renderer = \"$RUNNER_TEMP/renderers/wordcraft-cli\""
+              echo "pptx_renderer = \"$RUNNER_TEMP/renderers/deckcraft-cli\""
+            fi
+          } > "$cfg"
+          if [ -x "$RUNNER_TEMP/renderers/wordcraft-cli" ]; then echo "renderers: cached"; else echo "renderers: not cached (Word/PowerPoint page images unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          nproc; free -g | head -2
+      - name: Run
+        env:
+          EVID_PG_URL: postgres://contextual:contextual@localhost:5432/contextual_evid
+          AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
+          AGENT_MODEL: ${{ secrets.AGENT_MODEL }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          AGENT_EFFORT: medium
+          AGENT_TIMEOUT: "600"
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+        run: |
+          . "$RUNNER_TEMP/venv/bin/activate"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
+          if [ -z "$AGENT_API_KEY" ] || [ -z "$COHERE_API_KEY" ]; then echo "AGENT_API_KEY and COHERE_API_KEY are needed"; exit 1; fi
+          python src/eval/evidence/run_evidence.py --worker "$RUNNER_TEMP/bin/contextual-worker" --config "$RUNNER_TEMP/evid.toml" \
+            --set "$EVID" --out "$RUNNER_TEMP/out" --spend-cap "${{ needs.plan.outputs.cap }}" --select "${{ inputs.select }}" \
+            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --threads 3
+      - name: Encrypt
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          tar czf - -C "$RUNNER_TEMP/out" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/evid-run-${{ matrix.shard }}.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evid-run-${{ matrix.shard }}
+          path: ${{ runner.temp }}/evid-run-${{ matrix.shard }}.tgz.enc
+          retention-days: 7
+
+  grade:
+    needs: [plan, run]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          runs="${{ inputs.grade_runs }}"
+          if [ "${{ inputs.select }}" != "grade" ]; then runs="${{ github.run_id }} $runs"; fi
+          for r in $runs; do
+            gh run download "$r" -R "${{ github.repository }}" -p "evid-run-*" -D "$RUNNER_TEMP/dl/$r" || echo "no run artifacts in $r"
+          done
+          i=0
+          for f in $(find "$RUNNER_TEMP/dl" -name '*.tgz.enc' | sort); do
+            mkdir -p "$RUNNER_TEMP/runs/$i"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$RUNNER_TEMP/runs/$i"
+            i=$((i+1))
+          done
+          echo "run archives: $i"
+      - name: Grade
+        env:
+          AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: |
+          pip install --quiet "$(grep -E '^anthropic==' src/eval/agent/requirements.txt)"
+          python src/eval/evidence/grade.py --runs "$RUNNER_TEMP/runs" --out "$RUNNER_TEMP/report" --cap "${{ inputs.total_cap }}"
+          cat "$RUNNER_TEMP/report/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Encrypt
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          tar czf - -C "$RUNNER_TEMP/report" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/evid-report.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evid-report
+          path: ${{ runner.temp }}/evid-report.tgz.enc
+          retention-days: 7

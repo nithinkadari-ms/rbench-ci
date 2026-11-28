@@ -303,7 +303,8 @@ jobs:
           CONTEXTUAL_CORPUS_DIR: ${{ runner.temp }}/docling.rs/tests/data
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
-          python eval/agent/test_run_agent.py
+          pip install --quiet "$(grep -E '^anthropic==' eval/agent/requirements.txt)"
+          CONTEXTUAL_REQUIRE_ANTHROPIC_SDK=1 python eval/agent/test_run_agent.py
           config="$RUNNER_TEMP/agent-eval.toml"
           {
             echo '[parser]'
@@ -324,9 +325,13 @@ jobs:
           mock=$!
           sleep 2
           status=0
-          AGENT_BASE_URL=http://127.0.0.1:8765/v1 AGENT_MODEL=mock python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode llm --only-planned --out eval-out/agent-mock --min-accuracy 1.0 || status=1
+          AGENT_API=openai AGENT_BASE_URL=http://127.0.0.1:8765/v1 AGENT_MODEL=mock python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode llm --only-planned --out eval-out/agent-mock --min-accuracy 1.0 || status=1
+          # The native Messages API mode (prompt caching) against the same stand-in; the stand-in's
+          # token counts are made up, so its cost line only shows that the accounting runs.
+          AGENT_API=anthropic AGENT_API_KEY=mock AGENT_BASE_URL=http://127.0.0.1:8765/v1 AGENT_MODEL=claude-sonnet-5-5 python eval/agent/run_agent.py --worker "$worker" --config "$config" --mode llm --only-planned --out eval-out/agent-mock-native --min-accuracy 1.0 || status=1
           kill $mock
           cat eval-out/agent-mock/agent-report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f eval-out/agent-mock-native/agent-report.md ]; then cat eval-out/agent-mock-native/agent-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           exit $status
 
       - name: Agent evaluation with a real model
@@ -338,6 +343,8 @@ jobs:
           AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
           AGENT_MODEL: ${{ secrets.AGENT_MODEL }}
           AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          AGENT_API: anthropic
+          AGENT_EFFORT: medium
           AGENT_TIMEOUT: "600"
           AGENT_COHERE: ${{ inputs.agent_cohere }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
@@ -347,6 +354,7 @@ jobs:
             echo "skipped: the AGENT_BASE_URL, AGENT_MODEL and AGENT_API_KEY secrets are needed" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          pip install --quiet "$(grep -E '^anthropic==' eval/agent/requirements.txt)"
           config="$RUNNER_TEMP/agent-eval.toml"
           if [ "$AGENT_COHERE" = "true" ]; then
             if [ -z "$COHERE_API_KEY" ]; then
@@ -363,8 +371,10 @@ jobs:
             } > "$config"
             echo "embedding and rerank: Cohere (production defaults)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
-          # Any question ending in an error (wrong model name, rejected key, protocol problem) fails
-          # the step; wrong answers are measured, not gated.
+          # Native Messages API with prompt caching (AGENT_API=anthropic). Any question ending in an
+          # error (wrong model name, rejected key, protocol problem) fails the step; wrong answers
+          # are measured, not gated. The report's "prompt caching" line (token totals, estimated
+          # cost and the cost without caching) goes to the summary in the report step below.
           python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$config" --mode llm --out eval-out/agent-llm --max-errors 0
 
       - name: Agent evaluation with a real model (report)

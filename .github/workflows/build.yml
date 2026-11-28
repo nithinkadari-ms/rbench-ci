@@ -19,6 +19,10 @@ on:
         description: "In the agent evaluation, embed and rerank with real Cohere"
         type: boolean
         default: false
+      agent_limit:
+        description: "Real-model agent evaluation: run only the first N questions (0 = all)"
+        type: string
+        default: "0"
 
 permissions:
   contents: read
@@ -347,6 +351,7 @@ jobs:
           AGENT_EFFORT: medium
           AGENT_TIMEOUT: "600"
           AGENT_COHERE: ${{ inputs.agent_cohere }}
+          AGENT_LIMIT: ${{ inputs.agent_limit }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
@@ -375,7 +380,7 @@ jobs:
           # error (wrong model name, rejected key, protocol problem) fails the step; wrong answers
           # are measured, not gated. The report's "prompt caching" line (token totals, estimated
           # cost and the cost without caching) goes to the summary in the report step below.
-          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$config" --mode llm --out eval-out/agent-llm --max-errors 0
+          python eval/agent/run_agent.py --worker "$GITHUB_WORKSPACE/target/debug/contextual-worker" --config "$config" --mode llm --out eval-out/agent-llm --max-errors 0 --limit "${AGENT_LIMIT:-0}"
 
       - name: Agent evaluation with a real model (report)
         if: always() && github.event_name == 'workflow_dispatch' && inputs.agent_eval

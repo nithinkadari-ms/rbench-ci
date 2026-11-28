@@ -40,7 +40,7 @@ on:
         default: false
         type: boolean
       retr_variants:
-        description: "Retrieval variants as JSON [{name, open:{rerank, retrieval:{...}}}] (empty = default)"
+        description: "Retrieval variants as JSON [{name, open:{providers, rerank, retrieval:{...}}}] (empty = default); providers cohere uses the COHERE_API_KEY secret and costs money"
         required: false
         default: ""
         type: string
@@ -50,7 +50,7 @@ on:
         default: "harness,docling"
         type: string
       retr_opts:
-        description: 'Retrieval evaluation options as JSON {"split":"dev","budgets":[6000],"lite":true,"shards":{"vidore":4}} (empty = all splits, both budgets, full)'
+        description: 'Retrieval evaluation options as JSON {"split":"dev","budgets":[6000],"lite":true,"shards":{"vidore":4},"fetch_gold":true} (empty = all splits, both budgets, full; fetch_gold with parse_run: fetch the sets again and keep their gold as gold-<set> artifacts)'
         required: false
         default: ""
         type: string
@@ -180,7 +180,9 @@ jobs:
 
   data:
     needs: plan
-    if: inputs.parse_run == ''
+    # retr_opts fetch_gold: with parse_run, fetch the sets again only for their gold files (the data
+    # caches may have been evicted); they are kept as encrypted gold-<set> artifacts, not cached.
+    if: inputs.parse_run == '' || contains(inputs.retr_opts, '"fetch_gold"')
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -192,7 +194,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - id: c
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/e2e-data/${{ matrix.set }}
           key: e2e-data-${{ matrix.set }}-${{ inputs.mode }}-${{ inputs.data_version }}
@@ -204,6 +206,26 @@ jobs:
           du -sh "$E2E_DATA/${{ matrix.set }}"
       - name: Check
         run: test -s "$E2E_DATA/${{ matrix.set }}/manifest.jsonl" && wc -l "$E2E_DATA/${{ matrix.set }}/manifest.jsonl"
+      - uses: actions/cache/save@v4
+        if: steps.c.outputs.cache-hit != 'true' && inputs.parse_run == ''
+        with:
+          path: /home/runner/e2e-data/${{ matrix.set }}
+          key: e2e-data-${{ matrix.set }}-${{ inputs.mode }}-${{ inputs.data_version }}
+      - name: Gold archive
+        if: inputs.parse_run != ''
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          s="${{ matrix.set }}"
+          files="$s/manifest.jsonl"
+          if [ -f "$E2E_DATA/$s/gold.jsonl" ]; then files="$files $s/gold.jsonl"; fi
+          tar czf - -C "$E2E_DATA" $files | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/gold-$s.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: inputs.parse_run != ''
+        with:
+          name: gold-${{ matrix.set }}
+          path: ${{ runner.temp }}/gold-${{ matrix.set }}.tgz.enc
+          retention-days: 7
 
   parse:
     needs: [plan, build, data]
@@ -271,7 +293,7 @@ jobs:
           retention-days: 7
 
   eval:
-    needs: [plan, build, parse]
+    needs: [plan, build, data, parse]
     if: ${{ !cancelled() && inputs.only_shards == '' && needs.build.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 340
@@ -337,6 +359,29 @@ jobs:
         with:
           path: /home/runner/e2e-data/vidore
           key: e2e-data-vidore-${{ inputs.mode }}-${{ inputs.data_version }}
+      - name: Gold artifacts
+        if: startsWith(matrix.name, 'retr-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          RUN: ${{ needs.plan.outputs.run_id }}
+        run: |
+          # Without the data cache: the gold-<set> archive of this run (retr_opts fetch_gold) or of
+          # one of the parse_run runs.
+          set -e
+          for s in ${{ matrix.sets }}; do
+            if [ -s "$E2E_DATA/$s/gold.jsonl" ]; then continue; fi
+            for r in ${{ github.run_id }} $RUN; do
+              if gh run download "$r" -R "${{ github.repository }}" -n "gold-$s" -D "$RUNNER_TEMP/gold/$r-$s" > /dev/null 2>&1; then
+                mkdir -p "$E2E_DATA"
+                openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/gold/$r-$s/gold-$s.tgz.enc" | tar xzf - -C "$E2E_DATA"
+                echo "gold for $s from run $r"
+                break
+              fi
+            done
+            test -s "$E2E_DATA/$s/gold.jsonl" || { echo "no gold for $s: no data cache and no gold-$s artifact"; exit 1; }
+            echo "$s: gold $(wc -l < "$E2E_DATA/$s/gold.jsonl"), manifest $(wc -l < "$E2E_DATA/$s/manifest.jsonl")"
+          done
       - name: Inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -378,6 +423,8 @@ jobs:
           E2E_RETR_SHARD: ${{ matrix.shard || '0/1' }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          # Only retrieval variants with "providers":"cohere" get the real key (read by the e2e binary).
+          COHERE_API_KEY: ${{ startsWith(matrix.name, 'retr-') && contains(inputs.retr_variants, '"cohere"') && secrets.COHERE_API_KEY || '' }}
         run: |
           set -e
           name="${{ matrix.name }}"
@@ -389,6 +436,14 @@ jobs:
               ;;
             retr-*)
               pip install --quiet -r eval/e2e/requirements.txt
+              if echo "$E2E_RETR_VARIANTS" | grep -q '"cohere"'; then
+                # Real Cohere: no stand-in; the key stays in this step's environment and is never printed.
+                if [ -z "$COHERE_API_KEY" ]; then echo "cohere variants need the COHERE_API_KEY secret"; exit 1; fi
+                if echo "$E2E_RETR_VARIANTS" | grep -q '"local"'; then
+                  echo "cohere and local variants cannot share a run (E2E_PROVIDER_URL would send the Cohere requests to the stand-in)"; exit 1
+                fi
+                unset E2E_PROVIDER_URL E2E_PROVIDER_KEY
+              fi
               if echo "$E2E_RETR_VARIANTS" | grep -q '"local"'; then
                 pip install --quiet fastembed==0.5.1
                 export E2E_PROVIDER_URL=http://127.0.0.1:8977 E2E_PROVIDER_KEY=local

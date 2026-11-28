@@ -23,6 +23,10 @@ on:
         description: "Real-model agent evaluation: run only the first N questions (0 = all)"
         type: string
         default: "0"
+      agent_large_chat:
+        description: "Real-model agent evaluation in large-chat mode (file cards only, the model must use the tools)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -352,6 +356,7 @@ jobs:
           AGENT_TIMEOUT: "600"
           AGENT_COHERE: ${{ inputs.agent_cohere }}
           AGENT_LIMIT: ${{ inputs.agent_limit }}
+          AGENT_LARGE_CHAT: ${{ inputs.agent_large_chat }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
@@ -375,6 +380,16 @@ jobs:
               echo "blob_dir = \"$RUNNER_TEMP/agent-blobs-cohere\""
             } > "$config"
             echo "embedding and rerank: Cohere (production defaults)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$AGENT_LARGE_CHAT" = "true" ]; then
+            # Large-chat mode: the eval chat is small enough to go whole into the system context
+            # (context.full_context_max_tokens, 12,000 by default); a limit of 1 token sends the
+            # file cards instead, as for a chat too large to send in full.
+            large="${config%.toml}-large.toml"
+            cp "$config" "$large"
+            printf '[context]\nfull_context_max_tokens = 1\n' >> "$large"
+            config="$large"
+            echo "large-chat mode: file cards only (context.full_context_max_tokens = 1)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           # Native Messages API with prompt caching (AGENT_API=anthropic). Any question ending in an
           # error (wrong model name, rejected key, protocol problem) fails the step; wrong answers

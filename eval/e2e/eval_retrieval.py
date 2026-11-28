@@ -10,9 +10,19 @@ OUT_DIR/<set>-summary.json; prints aggregate numbers only.
 E2E_RETR_OPTS (JSON, optional): {"split": "dev"|"held"|"all", "budgets": [6000], "lite": true, "max_chats": N
 (single-file chats, sampled by hash), "max_questions": N (per shared-corpus chat)}; lite skips
 the agent follow-ups, the keyword-only search and the false-complete check (the main search is measured as
-before). E2E_RETR_SHARD "k/n" evaluates one of n shards (single-file chats by document, shared corpora by
-question); `merge` mode recomputes the summary over several shards' questions files:
-python -I eval_retrieval.py merge SET OUT_DIR Q1.jsonl [Q2.jsonl ...]"""
+before). max_chats and max_questions may also be {set: N} (sets not named are not capped); "parsed_only":
+true keeps only chats whose documents all have a harness parse (before the caps); "baseline": false skips
+the docling.rs + BM25 baseline. E2E_RETR_SHARD "k/n" evaluates one of n shards (single-file chats by
+document, shared corpora by question); `merge` mode recomputes the summary over several shards' questions
+files: python -I eval_retrieval.py merge SET OUT_DIR Q1.jsonl [Q2.jsonl ...]
+
+Variants with "providers": "cohere" call the real Cohere API (the e2e binary reads COHERE_API_KEY); the
+binary keeps every embedding and rerank answer for the life of a chat's process, so further variants and
+budgets of the same chat cost nothing. Each search row keeps `rerank` (requests, documents sent, best
+scores of the main ranking); <set>-usage.json sums the Cohere usage and cache counters of all chats. The
+printed gate columns: positives are answerable questions whose evidence was all shown (correct when the
+state is not insufficient_evidence), negatives are unanswerable questions and questions none of whose
+evidence was shown (correct when insufficient_evidence); balanced accuracy is the mean of the two rates."""
 import collections
 import json
 import math
@@ -30,6 +40,7 @@ import llm as L
 OPTS = json.loads(os.environ.get("E2E_RETR_OPTS") or "{}")
 BUDGETS = tuple(OPTS.get("budgets") or (6000, 2000))
 LITE = bool(OPTS.get("lite"))
+BASELINE = OPTS.get("baseline", True) is not False
 SPLIT = OPTS.get("split") or "all"
 FULL_CONTEXT = 12000
 ID = r"F\d+(?:\.[a-z][0-9.]*[0-9])?"
@@ -234,6 +245,8 @@ def harness_question(tools, set_name, g, texts, pages, budget, doc_filter, numbe
     h = dict(ok=True, state=po["state"], reason=po["reason"], tokens=res["tokens"], content_tokens=content_tokens, ms=res.get("ms"), text_hits=th, page_hits=ph,
              items=len(po["items"]), complete_items=sum(1 for v in po["complete"].values() if v),
              evidence_in_complete=in_complete, features=features(res["text"]))
+    if res.get("rerank"):
+        h["rerank"] = res["rerank"]
     # false-complete check on complete items (default budget only)
     if budget == BUDGETS[0] and not LITE:
         fc, checked = 0, 0
@@ -338,7 +351,7 @@ def run_chat(job):
     out = []
     debug, debug_fc = [], []
     base = None
-    if "docling" in views:
+    if "docling" in views and BASELINE:
         chunks = []
         for d in chat["docs"]:
             for c in D.chunks(views["docling"][d], enc):
@@ -410,6 +423,10 @@ def run_chat(job):
                             rec["docling_content"] = dict(ok=True, tokens=cused, text_hits=[cs.contains(t) for t in texts],
                                                           page_hits=page_hits(cs, pages, ptexts["docling"]))
                     out.append(rec)
+        if tools and out:
+            u = tools.req(dict(op="usage"))
+            if u.get("ok"):
+                out[0]["usage"] = dict(cohere=u.get("cohere") or {}, cache=u.get("cache") or {})
     finally:
         if tools:
             tools.close()
@@ -539,8 +556,21 @@ def summarize(set_name, rows):
     return res
 
 
-def select(set_name, chats):
+def cap_of(name, set_name):
+    cap = OPTS.get(name)
+    if isinstance(cap, dict):
+        cap = cap.get(set_name)
+    return int(cap) if cap else None
+
+
+def parsed(chat, parsed_dir):
+    return all(os.path.exists(os.path.join(parsed_dir, "harness", d + ".json")) for d in chat["docs"])
+
+
+def select(set_name, chats, parsed_dir=None):
     """Keeps the questions of E2E_RETR_OPTS split and of this job's E2E_RETR_SHARD."""
+    if OPTS.get("parsed_only") and parsed_dir:
+        chats = [c for c in chats if parsed(c, parsed_dir)]
     shard = os.environ.get("E2E_RETR_SHARD") or "0/1"
     k, n = (int(x) for x in shard.split("/"))
     out = []
@@ -553,14 +583,14 @@ def select(set_name, chats):
             if n > 1 and int(C.h("shard:" + key), 16) % n != k:
                 continue
             qs.append(g)
-        cap = OPTS.get("max_questions")
+        cap = cap_of("max_questions", set_name)
         if cap and len(chat["docs"]) != 1:
-            qs = sorted(qs, key=lambda g: C.h("sample:" + g["qid"]))[:int(cap)]
+            qs = sorted(qs, key=lambda g: C.h("sample:" + g["qid"]))[:cap]
         if qs:
             out.append(dict(chat, questions=qs))
-    cap = OPTS.get("max_chats")
+    cap = cap_of("max_chats", set_name)
     if cap:
-        single = sorted((c for c in out if len(c["docs"]) == 1), key=lambda c: C.h("sample:" + c["docs"][0]))[:int(cap)]
+        single = sorted((c for c in out if len(c["docs"]) == 1), key=lambda c: C.h("sample:" + c["docs"][0]))[:cap]
         out = single + [c for c in out if len(c["docs"]) != 1]
     return out
 
@@ -582,6 +612,38 @@ def rate(cross, bucket, state):
     return (cross.get(bucket + "|" + state, 0) / total) if total else None
 
 
+def gate(cross):
+    """(positive rate, negative rate, balanced accuracy, positives, negatives) of the result state as an
+    evidence gate: positives (all evidence shown) should not be insufficient_evidence, negatives
+    (unanswerable or none shown) should."""
+    def count(buckets, insufficient):
+        n = k = 0
+        for key, v in cross.items():
+            b, state = key.split("|", 1)
+            if b in buckets:
+                n += v
+                if (state == "insufficient_evidence") == insufficient:
+                    k += v
+        return k, n
+    pk, pn = count(("all_delivered",), False)
+    nk, nn = count(("unanswerable", "none_delivered"), True)
+    tpr = pk / pn if pn else None
+    tnr = nk / nn if nn else None
+    ba = (tpr + tnr) / 2 if tpr is not None and tnr is not None else None
+    return tpr, tnr, ba, pn, nn
+
+
+def usage_total(rows):
+    total = collections.Counter()
+    for r in rows:
+        u = r.get("usage") or {}
+        for part in ("cohere", "cache"):
+            for k, v in (u.get(part) or {}).items():
+                if isinstance(v, (int, float)):
+                    total[part + "." + k] += v
+    return dict(total)
+
+
 def main():
     if sys.argv[1] == "merge":
         set_name, out_dir = sys.argv[2:4]
@@ -596,7 +658,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     gold = C.jsonl(os.path.join(C.set_dir(set_name), "gold.jsonl"))
     manifest = C.jsonl(os.path.join(C.set_dir(set_name), "manifest.jsonl"))
-    chats = select(set_name, chats_for(set_name, gold, manifest))
+    chats = select(set_name, chats_for(set_name, gold, manifest), parsed_dir)
     C.log("retrieval", set_name, "chats", len(chats), "questions", sum(len(c["questions"]) for c in chats), "variants", [v["name"] for v in variants])
     rows = []
     jobs = [(set_name, c, parsed_dir, binary, variants) for c in chats]
@@ -606,10 +668,12 @@ def main():
             if (i + 1) % 25 == 0:
                 C.log("chats done", i + 1, "/", len(chats))
     C.write_jsonl(os.path.join(out_dir, set_name + "-questions.jsonl"), rows)
+    usage = usage_total(rows)
+    C.dump(dict(set=set_name, chats=len(chats), usage=usage), os.path.join(out_dir, set_name + "-usage.json"))
     summ = report(set_name, rows, out_dir)
     lines = ["### Retrieval: %s" % set_name, "",
-             "| variant | split | budget | questions | harness recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | harness tokens | diff at harness tokens [95% CI] | diff at harness content tokens [95% CI] | answered: all / none delivered | insufficient: all / none delivered / unanswerable | states |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| variant | split | budget | questions | harness recall | docling+BM25 recall | diff [95% CI] | harness all-evidence | docling all-evidence | harness tokens | diff at harness tokens [95% CI] | diff at harness content tokens [95% CI] | answered: all / none delivered | insufficient: all / none delivered / unanswerable | gate: positives ok / negatives ok / balanced (n pos / neg) | states |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for v in variants:
         for split in ("all", "dev", "held"):
             for key, s in summ.get(v["name"], {}).get(split, {}).items():
@@ -620,14 +684,19 @@ def main():
                 pr, pm = s["paired_recall"], s["paired_recall_matched_tokens"]
                 cross = s["state_by_delivery"]
                 pc = s.get("paired_recall_content_tokens")
-                lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s / %s / %s | %s |" % (
+                tpr, tnr, ba, pn, nn = gate(cross)
+                lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s / %s / %s | %s / %s / %s (%d / %d) | %s |" % (
                     v["name"], split, b, s["questions"], C.fmt(h["evidence_recall"][0]), C.fmt(d["evidence_recall"][0]),
                     C.ci(pr["diff"], pr["lo"], pr["hi"]) if pr else "–", C.fmt(h["all_evidence"][0]), C.fmt(d["all_evidence"][0]),
                     C.fmt(h["mean_tokens"], 0), C.ci(pm["diff"], pm["lo"], pm["hi"]) if pm else "–", C.ci(pc["diff"], pc["lo"], pc["hi"]) if pc else "–",
                     C.fmt(rate(cross, "all_delivered", "answered_with_support")), C.fmt(rate(cross, "none_delivered", "answered_with_support")),
                     C.fmt(rate(cross, "all_delivered", "insufficient_evidence")), C.fmt(rate(cross, "none_delivered", "insufficient_evidence")),
-                    C.fmt(rate(cross, "unanswerable", "insufficient_evidence")), json.dumps(s["states"])))
+                    C.fmt(rate(cross, "unanswerable", "insufficient_evidence")), C.fmt(tpr), C.fmt(tnr), C.fmt(ba), pn, nn,
+                    json.dumps(s["states"])))
     lines.append("")
+    if usage:
+        lines.append("Cohere usage (%s, %d chats): %s" % (set_name, len(chats), ", ".join("%s %s" % (k, C.fmt(v, 0)) for k, v in sorted(usage.items()))))
+        lines.append("")
     C.summary_out("\n".join(lines))
 
 

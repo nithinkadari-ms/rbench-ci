@@ -166,11 +166,66 @@ jobs:
         if: success() || failure()
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: Postgres with TLS
+        if: success() || failure()
+        run: |
+          set -e
+          # A second Postgres that takes only TLS connections (hostssl), for
+          # crates/contextual-store/tests/tls.rs: a throwaway CA, a server certificate for
+          # localhost, a client certificate for the role certuser and an unrelated CA, all made
+          # here and valid for two days. No secret is involved; keys are never printed.
+          dir="$RUNNER_TEMP/pg-tls"
+          mkdir -p "$dir/server"
+          cd "$dir"
+          printf '[req]\ndistinguished_name = dn\n[dn]\n[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n' > ca.cnf
+          printf 'basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost\n' > server.ext
+          printf 'basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nextendedKeyUsage = clientAuth\n' > client.ext
+          for ca in ca other-ca; do
+            openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+              -subj "/CN=Contextual test $ca" -config ca.cnf -extensions v3 -keyout "$ca.key" -out "$ca.crt"
+          done
+          for leaf in server:localhost client:certuser; do
+            name="${leaf%%:*}"; cn="${leaf#*:}"
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+              -subj "/CN=$cn" -config ca.cnf -keyout "$name.key" -out "$name.csr"
+            openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+              -extfile "$name.ext" -out "$name.crt"
+          done
+          printf 'local all all trust\nhostssl all certuser all cert\nhostssl all all all scram-sha-256\n' > server/pg_hba.conf
+          cp server.crt server.key ca.crt server/
+          image=pgvector/pgvector:0.8.0-pg17
+          # Postgres reads its key only when the server's own user owns it with mode 600.
+          uid=$(docker run --rm --entrypoint id "$image" -u postgres)
+          sudo chown -R "$uid" server
+          sudo chmod 600 server/server.key
+          docker run -d --name pg-tls -p 5433:5432 \
+            -e POSTGRES_USER=contextual -e POSTGRES_PASSWORD=contextual -e POSTGRES_DB=contextual_test \
+            -v "$dir/server:/certs:ro" "$image" \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key \
+            -c ssl_ca_file=/certs/ca.crt -c hba_file=/certs/pg_hba.conf > /dev/null
+          # The image's first start runs a socket-only server to create the database, so wait
+          # for TCP.
+          for _ in $(seq 1 60); do
+            if docker exec pg-tls pg_isready -h 127.0.0.1 -U contextual -d contextual_test > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          if ! docker exec pg-tls pg_isready -h 127.0.0.1 -U contextual -d contextual_test; then
+            docker logs pg-tls
+            exit 1
+          fi
+          docker exec pg-tls psql -q -U contextual -d contextual_test -c "CREATE ROLE certuser LOGIN"
+          echo "TLS-only Postgres on port 5433 (server certificate for localhost)" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Test
         if: success() || failure()
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
+          CONTEXTUAL_TEST_POSTGRES_TLS_URL: postgres://contextual:contextual@localhost:5433/contextual_test
+          CONTEXTUAL_TEST_POSTGRES_TLS_CERTS: ${{ runner.temp }}/pg-tls
+          CONTEXTUAL_REQUIRE_POSTGRES_TLS: "1"
         run: |
           status=0
           cargo test --workspace --all-features --no-fail-fast || status=1

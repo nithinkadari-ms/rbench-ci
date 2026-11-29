@@ -27,6 +27,14 @@ on:
         description: "Real-model agent evaluation in large-chat mode (file cards only, the model must use the tools)"
         type: boolean
         default: false
+      office_scan:
+        description: "Also scan real Word/PowerPoint files with the hidden-text check before and after (counts in the summary, detail encrypted)"
+        type: boolean
+        default: false
+      office_scan_before:
+        description: "Source ref whose hidden-text check the office_scan compares with"
+        type: string
+        default: "checkpoint-2026-11-28"
 
 permissions:
   contents: read
@@ -45,7 +53,7 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     # The manual real-provider evaluations need room beyond the usual two hours.
-    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval) && 240 || 120 }}
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval || inputs.office_scan) && 240 || 120 }}
     services:
       postgres:
         image: pgvector/pgvector:0.8.0-pg17
@@ -382,9 +390,9 @@ jobs:
             echo "embedding and rerank: Cohere (production defaults)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$AGENT_LARGE_CHAT" = "true" ]; then
-            # Large-chat mode: the eval chat is small enough to go whole into the system context
-            # (context.full_context_max_tokens, 12,000 by default); a limit of 1 token sends the
-            # file cards instead, as for a chat too large to send in full.
+            # Large-chat mode: the eval chat is small enough to be read whole with read_all
+            # (context.full_context_max_tokens, 12,000 by default); a limit of 1 token makes it a
+            # chat too large to read in full, so the model must search and read.
             large="${config%.toml}-large.toml"
             cp "$config" "$large"
             printf '[context]\nfull_context_max_tokens = 1\n' >> "$large"
@@ -420,6 +428,52 @@ jobs:
           if [ -f eval-out/parse-report.md ]; then cat eval-out/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f eval-out/retrieval-report.md ]; then cat eval-out/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           exit $status
+
+      - uses: actions/cache/restore@v4
+        id: office-files
+        if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.office_scan
+        with:
+          path: /home/runner/e2e-data/office
+          key: e2e-data-office-full-v1
+
+      - uses: actions/checkout@v4
+        if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.office_scan
+        with:
+          ref: ${{ inputs.office_scan_before }}
+          repository: nithinkadari55/Contextual
+          ssh-key: ${{ secrets.SRC_KEY }}
+          path: src-before
+          persist-credentials: false
+
+      - name: Office hidden-text scan (real files, before and after)
+        if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.office_scan
+        timeout-minutes: 75
+        env:
+          CONTEXTUAL_DOCX_RENDERER: ${{ runner.temp }}/renderers/wordcraft-cli
+          CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+        run: |
+          set -e
+          out="$GITHUB_WORKSPACE/eval-out/office-scan"
+          mkdir -p "$out"
+          # The real files: the DOCX/PPTX the OfficeComprehensionBenchmark links to (the e2e
+          # office cache) and docling.rs v2.84.0's test DOCX/PPTX (cloned by the Corpus step).
+          dirs="$RUNNER_TEMP/docling.rs/tests/data"
+          if [ -d /home/runner/e2e-data/office/files ]; then
+            dirs="/home/runner/e2e-data/office/files $dirs"
+          else
+            echo "office scan: the OCB office files (cache e2e-data-office-full-v1) are not available; only the docling.rs test files are scanned" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          # Before: the check of the earlier ref (its findings only; colour findings then stayed in
+          # the text with a warning). The scanner builds against both refs.
+          cp crates/contextual-worker/examples/office_scan.rs src-before/crates/contextual-worker/examples/office_scan.rs
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target-before" cargo build -q -p contextual-worker --example office_scan --manifest-path src-before/Cargo.toml
+          "$RUNNER_TEMP/target-before/debug/examples/office_scan" $dirs > "$out/before.jsonl"
+          # After: every finding with the rendered page's verdict and the decision taken. Standard
+          # output holds counts only; names and text go to the encrypted artifact.
+          cargo build -q -p contextual-worker --example office_verdicts
+          target/debug/examples/office_verdicts --detail "$out/after.jsonl" $dirs > "$out/after-counts.json"
+          python3 -I scripts/office_scan_report.py "$out" "$RUNNER_TEMP/renderers" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf src-before
 
       - name: Retrieval evaluation with Cohere
         if: (success() || failure()) && github.event_name == 'workflow_dispatch' && inputs.cohere_eval

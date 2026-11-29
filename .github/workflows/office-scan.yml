@@ -42,7 +42,7 @@ env:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -89,77 +89,63 @@ jobs:
         with:
           path: ${{ runner.temp }}/renderers
           key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
-      - name: Build both checks
+      - name: Models (after side)
+        working-directory: src-after
+        run: python3 scripts/fetch_models.py
+      - name: Build both checks (release)
         run: |
           set -e
-          # The scanner only calls trust::office::findings, whose signature is the same in both refs.
+          # The before side's scanner only calls trust::office::findings, whose signature is the
+          # same in both refs; the after side runs the production path (office_verdicts).
           cp src-after/crates/contextual-worker/examples/office_scan.rs src-before/crates/contextual-worker/examples/
-          for t in before after; do
-            cargo build --release -q -p contextual-worker --example office_scan --manifest-path "src-$t/Cargo.toml"
-          done
-      - name: Scan
+          cargo build --release -q -p contextual-worker --example office_scan --manifest-path src-before/Cargo.toml
+          cargo build --release -q -p contextual-worker --example office_verdicts --manifest-path src-after/Cargo.toml
+      - name: Scan before and after
+        timeout-minutes: 90
+        env:
+          CONTEXTUAL_DOCX_RENDERER: ${{ runner.temp }}/renderers/wordcraft-cli
+          CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/src-after/.models
         run: |
           set -e
           out="$RUNNER_TEMP/scan"
-          mkdir -p "$out"
-          for t in before after; do
-            "src-$t/target/release/examples/office_scan" "$E2E_DATA/office/files" "$RUNNER_TEMP/docling.rs/tests/data" > "$out/$t.jsonl"
-          done
-          python3 - "$out" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
-          import collections, json, sys
+          mkdir -p "$out/per-file"
+          dirs="$E2E_DATA/office/files $RUNNER_TEMP/docling.rs/tests/data"
+          src-before/target/release/examples/office_scan $dirs > "$out/before.jsonl"
+          # After: one process per file, as production runs one worker per file, with a memory cap
+          # and a time limit, so one heavy file cannot starve the runner. A file that fails is
+          # recorded and the scan goes on.
+          find $dirs -type f \( -iname '*.docx' -o -iname '*.docm' -o -iname '*.pptx' -o -iname '*.pptm' \) | sort > "$out/files.txt"
+          n=0; failed=0
+          while IFS= read -r f; do
+            n=$((n+1))
+            if ! timeout 600 prlimit --as=6442450944 -- src-after/target/release/examples/office_verdicts \
+                 --detail "$out/per-file/$n.jsonl" "$f" > "$out/per-file/$n.counts.json" 2> "$out/per-file/$n.err"; then
+              failed=$((failed+1))
+              python3 -c 'import json,sys; print(json.dumps({"file": sys.argv[1], "format": sys.argv[1].rsplit(".", 1)[-1].lower(), "error": "scan process failed or timed out"}))' "$f" > "$out/per-file/$n.jsonl"
+              echo '{}' > "$out/per-file/$n.counts.json"
+            fi
+          done < "$out/files.txt"
+          cat "$out"/per-file/*.jsonl > "$out/after.jsonl"
+          python3 - "$out" <<'PY'
+          import glob, json, sys
           out = sys.argv[1]
-          for t in ("before", "after"):
-              rows = [json.loads(l) for l in open(f"{out}/{t}.jsonl")]
-              files = len(rows)
-              errors = sum(1 for r in rows if "error" in r)
-              flagged = sum(1 for r in rows if r.get("spans"))
-              reasons = collections.Counter(s["reason"] for r in rows for s in r.get("spans", []))
-              print(f"{t}: {files} files, {errors} unreadable, {flagged} with findings, {dict(reasons)}")
-          EOF
-      - name: Render pages and slides with colour findings
-        if: steps.renderers.outputs.cache-hit == 'true'
-        env:
-          MAX_RENDERS: ${{ inputs.max_renders }}
-        run: |
-          out="$RUNNER_TEMP/scan"
-          python3 - "$out" "$RUNNER_TEMP/renderers" <<'EOF'
-          import json, os, shutil, subprocess, sys
-          out, tools = sys.argv[1], sys.argv[2]
-          limit = int(os.environ["MAX_RENDERS"])
-          wanted = {}
-          for t in ("before", "after"):
-              for line in open(f"{out}/{t}.jsonl"):
-                  r = json.loads(line)
-                  pages = wanted.setdefault(r["file"], set())
-                  for s in r.get("spans", []):
-                      if s["colour"]:
-                          pages.add(s["page"] or 0)
-          wanted = {f: p for f, p in wanted.items() if p}
-          os.makedirs(f"{out}/files", exist_ok=True)
-          os.makedirs(f"{out}/images", exist_ok=True)
-          index, done = [], 0
-          for n, (f, pages) in enumerate(sorted(wanted.items())):
-              ext = f.rsplit(".", 1)[-1].lower()
-              key = "f%03d" % n
-              shutil.copy(f, f"{out}/files/{key}.{ext}")
-              targets = sorted(p for p in pages if p) if ext.startswith("ppt") else [1, 2, 3]
-              for p in targets:
-                  if done >= limit:
-                      break
-                  png = f"{out}/images/{key}-{p}.png"
-                  if ext.startswith("ppt"):
-                      cmd = [f"{tools}/deckcraft-cli", "render", f, "--slide", str(p - 1), "--scale", "1", png]
-                  else:
-                      cmd = [f"{tools}/wordcraft-cli", "render", f, png, "--page", str(p), "--scale", "1"]
-                  try:
-                      ok = subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0
-                  except subprocess.TimeoutExpired:
-                      ok = False
-                  done += ok
-              index.append({"key": key, "file": f, "pages": sorted(pages)})
-          json.dump(index, open(f"{out}/index.json", "w"), indent=1)
-          print("files with colour findings", len(wanted), "images", done)
-          EOF
+          def add(a, b):
+              for k, v in b.items():
+                  if isinstance(v, dict):
+                      add(a.setdefault(k, {}), v)
+                  elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                      a[k] = a.get(k, 0) + v
+          total = {"totals": {}, "findings_by_reason_and_decision": {}}
+          for p in sorted(glob.glob(f"{out}/per-file/*.counts.json")):
+              try:
+                  add(total, json.load(open(p)))
+              except Exception:
+                  pass
+          json.dump(total, open(f"{out}/after-counts.json", "w"), indent=1, sort_keys=True)
+          PY
+          echo "office scan: $n files, $failed scan processes failed or timed out" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I src-after/scripts/office_scan_report.py "$out" "$RUNNER_TEMP/renderers" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Encrypt
         if: success() || failure()
         env:

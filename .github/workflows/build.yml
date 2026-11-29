@@ -173,9 +173,11 @@ jobs:
           # A second Postgres that takes only TLS connections (hostssl), for
           # crates/contextual-store/tests/tls.rs: a throwaway CA, a server certificate for
           # localhost, a client certificate for the role certuser and an unrelated CA, all made
-          # here and valid for two days. No secret is involved; keys are never printed.
+          # here and valid for two days. No secret is involved; keys are never printed. Its
+          # socket directory is mounted at $dir/socket for the Unix-socket test.
           dir="$RUNNER_TEMP/pg-tls"
-          mkdir -p "$dir/server"
+          mkdir -p "$dir/server" "$dir/socket"
+          chmod 777 "$dir/socket"
           cd "$dir"
           printf '[req]\ndistinguished_name = dn\n[dn]\n[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n' > ca.cnf
           printf 'basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost\n' > server.ext
@@ -200,7 +202,7 @@ jobs:
           sudo chmod 600 server/server.key
           docker run -d --name pg-tls -p 5433:5432 \
             -e POSTGRES_USER=contextual -e POSTGRES_PASSWORD=contextual -e POSTGRES_DB=contextual_test \
-            -v "$dir/server:/certs:ro" "$image" \
+            -v "$dir/server:/certs:ro" -v "$dir/socket:/var/run/postgresql" "$image" \
             -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key \
             -c ssl_ca_file=/certs/ca.crt -c hba_file=/certs/pg_hba.conf > /dev/null
           # The image's first start runs a socket-only server to create the database, so wait

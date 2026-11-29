@@ -508,6 +508,8 @@ jobs:
         env:
           CONTEXTUAL_DOCX_RENDERER: ${{ runner.temp }}/renderers/wordcraft-cli
           CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+          # The after side parses every file as the worker does (docling, then the check).
+          CONTEXTUAL_MODELS_DIR: ${{ github.workspace }}/.models
         run: |
           set -e
           out="$GITHUB_WORKSPACE/eval-out/office-scan"
@@ -525,8 +527,9 @@ jobs:
           cp crates/contextual-worker/examples/office_scan.rs src-before/crates/contextual-worker/examples/office_scan.rs
           CARGO_TARGET_DIR="$RUNNER_TEMP/target-before" cargo build -q -p contextual-worker --example office_scan --manifest-path src-before/Cargo.toml
           "$RUNNER_TEMP/target-before/debug/examples/office_scan" $dirs > "$out/before.jsonl"
-          # After: every finding with the rendered page's verdict and the decision taken. Standard
-          # output holds counts only; names and text go to the encrypted artifact.
+          # After: every finding with the rendered page's verdict and the decision the production
+          # path took (parse, coverage gate, matching). Standard output holds counts only; names
+          # and text go to the encrypted artifact.
           cargo build -q -p contextual-worker --example office_verdicts
           target/debug/examples/office_verdicts --detail "$out/after.jsonl" $dirs > "$out/after-counts.json"
           python3 -I scripts/office_scan_report.py "$out" "$RUNNER_TEMP/renderers" | tee -a "$GITHUB_STEP_SUMMARY"

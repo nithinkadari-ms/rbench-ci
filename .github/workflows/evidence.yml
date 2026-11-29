@@ -16,11 +16,11 @@ on:
         default: evidence
         type: string
       select:
-        description: "smoke = two questions per type (one follow-up chat); rest = all but the smoke questions; all; grade = only grade grade_runs"
+        description: "smoke = two questions per type (one follow-up chat); rest = all but the smoke questions; all; regression = all, restricted to the fixed regression questions (src/eval/regression/cases.jsonl); grade = only grade grade_runs"
         required: true
         default: smoke
         type: choice
-        options: [smoke, rest, all, grade]
+        options: [smoke, rest, all, regression, grade]
       types:
         description: "Empty = stage 1 (discovery set, ~13 per type); a comma list of case types = stage 2 (n per type, other documents)"
         required: false
@@ -267,8 +267,8 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
           if [ -z "$AGENT_API_KEY" ] || [ -z "$COHERE_API_KEY" ]; then echo "AGENT_API_KEY and COHERE_API_KEY are needed"; exit 1; fi
           python src/eval/evidence/run_evidence.py --worker "$RUNNER_TEMP/bin/contextual-worker" --config "$RUNNER_TEMP/evid.toml" \
-            --set "$EVID" --out "$RUNNER_TEMP/out" --spend-cap "${{ needs.plan.outputs.cap }}" --select "${{ inputs.select }}" \
-            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --threads 3
+            --set "$EVID" --out "$RUNNER_TEMP/out" --spend-cap "${{ needs.plan.outputs.cap }}" --select "${{ inputs.select == 'regression' && 'all' || inputs.select }}" \
+            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --threads 3 ${{ inputs.select == 'regression' && '--cases src/eval/regression/cases.jsonl' || '' }}
       - name: Encrypt
         if: always()
         env:

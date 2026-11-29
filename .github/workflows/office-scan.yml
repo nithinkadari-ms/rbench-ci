@@ -74,6 +74,12 @@ jobs:
         run: |
           pip install --quiet -r eval/e2e/requirements.txt
           python -I eval/e2e/data.py office
+      - name: Keep the office files for later runs
+        if: steps.data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/e2e-data/office
+          key: e2e-data-office-full-${{ inputs.data_version }}
       - name: docling.rs test files
         run: |
           git clone -q --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"

@@ -6,6 +6,11 @@ name: evidence
 # Spend: run_evidence.py stops each shard at sonnet_cap / shards; grade.py stops grading once the
 # run's Anthropic total reaches total_cap. Logs and the step summary carry aggregates only;
 # everything else leaves the runner AES-encrypted (secrets.ARTIFACT_KEY).
+# Providers: with secrets.COHERE_API_KEY set, Cohere (embed-v4.0, rerank-v3.5) as shipped. With it
+# empty, each run job starts the Cohere-shaped stand-in with open models on the runner's CPU
+# (eval/rehearsal/cohere_standin.py, STANDIN_MODELS=granite-qwen: granite-embedding-311m-
+# multilingual-r2 at 768 dimensions, Qwen3-Reranker-0.6B) and points the harness's own Cohere
+# clients at it through CONTEXTUAL__ overrides; scores are then not comparable with Cohere runs.
 
 on:
   workflow_dispatch:
@@ -188,6 +193,14 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
+      - name: Free disk
+        run: |
+          # Toolchains this job never uses; only file-system totals are logged.
+          fs() { df -h -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null || df -h; }
+          echo "before:"; fs
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af 2>/dev/null | tail -1 || true
+          echo "after:"; fs
       - uses: actions/checkout@v4
         with:
           repository: nithinkadari55/Contextual
@@ -197,6 +210,22 @@ jobs:
           path: src
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
+      - name: Providers
+        id: providers
+        env:
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+        run: |
+          if [ -n "$COHERE_API_KEY" ]; then
+            echo "mode=cohere" >> "$GITHUB_OUTPUT"; echo "providers: Cohere (COHERE_API_KEY is set)"
+          else
+            echo "mode=local" >> "$GITHUB_OUTPUT"; echo "providers: open models on the runner (COHERE_API_KEY is empty)"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.providers.outputs.mode == 'local'
+        with:
+          path: ci
+          sparse-checkout: eval/rehearsal
+          persist-credentials: false
       - name: Inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -253,6 +282,54 @@ jobs:
           } > "$cfg"
           if [ -x "$RUNNER_TEMP/renderers/wordcraft-cli" ]; then echo "renderers: cached"; else echo "renderers: not cached (Word/PowerPoint page images unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"; fi
           nproc; free -g | head -2
+      - uses: actions/cache/restore@v4
+        id: local-models
+        if: steps.providers.outputs.mode == 'local'
+        with:
+          path: ${{ runner.temp }}/local-models
+          # Revisions as pinned in eval/rehearsal/local_models.py (the fetch checks every file anyway).
+          key: local-models-granite-emb-311m-r2-44399559-int8-qwen3-reranker-0.6b-onnx-9995c50e
+      - name: Local models
+        if: steps.providers.outputs.mode == 'local'
+        run: |
+          set -e
+          # Nothing reaches the real Cohere hosts from this job.
+          echo "127.0.0.1 api.cohere.com api.cohere.ai" | sudo tee -a /etc/hosts > /dev/null
+          python3 -m venv "$RUNNER_TEMP/standin"
+          "$RUNNER_TEMP/standin/bin/pip" install --quiet -r ci/eval/rehearsal/requirements-local-models.txt
+          "$RUNNER_TEMP/standin/bin/python" -I ci/eval/rehearsal/local_models.py fetch "$RUNNER_TEMP/local-models"
+      - uses: actions/cache/save@v4
+        if: steps.providers.outputs.mode == 'local' && steps.local-models.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/local-models
+          key: ${{ steps.local-models.outputs.cache-primary-key }}
+      - name: Local model stand-in
+        if: steps.providers.outputs.mode == 'local'
+        env:
+          STANDIN_MODELS: granite-qwen
+          STANDIN_THREADS: "4"
+        run: |
+          set -e
+          log="$RUNNER_TEMP/standin-out/local-standin.log"
+          mkdir -p "$RUNNER_TEMP/standin-out"
+          nohup "$RUNNER_TEMP/standin/bin/python" -I ci/eval/rehearsal/cohere_standin.py --port 8977 --models "$RUNNER_TEMP/local-models" \
+            --cache "$RUNNER_TEMP/standin-cache" --stats "$RUNNER_TEMP/standin-out/local-standin.json" > "$log" 2>&1 &
+          pid=$!
+          for i in $(seq 1 120); do curl -sf http://127.0.0.1:8977/ > /dev/null && break; kill -0 "$pid" 2>/dev/null || break; sleep 5; done
+          if ! curl -sf http://127.0.0.1:8977/ > /dev/null; then echo "::error::local model stand-in did not start"; tail -20 "$log"; exit 1; fi
+          grep -E '^(stand-in models|self-test)' "$log" || true  # model-card sentences only
+          # The harness's own Cohere clients, pointed at the stand-in (Config::from_environment).
+          # Timeouts: a CPU rerank of up to 150 candidates, queued behind other searches, takes minutes.
+          {
+            echo "CONTEXTUAL__PROVIDERS__EMBEDDING__BASE_URL=http://127.0.0.1:8977"
+            echo "CONTEXTUAL__PROVIDERS__EMBEDDING__MODEL=granite-embedding-311m-multilingual-r2"
+            echo "CONTEXTUAL__PROVIDERS__EMBEDDING__DIMENSIONS=768"
+            echo "CONTEXTUAL__PROVIDERS__EMBEDDING__TIMEOUT_SECS=1800"
+            echo "CONTEXTUAL__PROVIDERS__RERANK__BASE_URL=http://127.0.0.1:8977"
+            echo "CONTEXTUAL__PROVIDERS__RERANK__MODEL=qwen3-reranker-0.6b"
+            echo "CONTEXTUAL__PROVIDERS__RERANK__TIMEOUT_SECS=1800"
+          } >> "$GITHUB_ENV"
+          echo "Cohere stand-in with open models on 127.0.0.1:8977"
       - name: Run
         env:
           EVID_PG_URL: postgres://contextual:contextual@localhost:5432/contextual_evid
@@ -262,13 +339,23 @@ jobs:
           AGENT_EFFORT: medium
           AGENT_TIMEOUT: "600"
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          LOCAL_PROVIDERS: ${{ steps.providers.outputs.mode == 'local' && '1' || '' }}
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
-          if [ -z "$AGENT_API_KEY" ] || [ -z "$COHERE_API_KEY" ]; then echo "AGENT_API_KEY and COHERE_API_KEY are needed"; exit 1; fi
+          if [ -z "$AGENT_API_KEY" ]; then echo "AGENT_API_KEY is needed"; exit 1; fi
+          # The stand-in only checks that a key is sent.
+          if [ -n "$LOCAL_PROVIDERS" ]; then export COHERE_API_KEY=local-standin; fi
           python src/eval/evidence/run_evidence.py --worker "$RUNNER_TEMP/bin/contextual-worker" --config "$RUNNER_TEMP/evid.toml" \
             --set "$EVID" --out "$RUNNER_TEMP/out" --spend-cap "${{ needs.plan.outputs.cap }}" --select "${{ inputs.select == 'regression' && 'all' || inputs.select }}" \
             --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --threads 3 ${{ inputs.select == 'regression' && '--cases src/eval/regression/cases.jsonl' || '' }}
+      - name: Local model stand-in summary
+        if: always() && steps.providers.outputs.mode == 'local'
+        run: |
+          # Counts only (calls, inputs, truncations, seconds); the stats and log go into the encrypted artifact.
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP"/standin-out/local-standin.* "$RUNNER_TEMP/out/" 2>/dev/null || true
+          python3 -I ci/eval/rehearsal/summarize.py local-standin "$RUNNER_TEMP/out/local-standin.json" "${{ matrix.shard }}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Encrypt
         if: always()
         env:

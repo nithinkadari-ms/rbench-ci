@@ -1,19 +1,28 @@
-"""Rehearsal-only Cohere v2 stand-in (never shipped): the e2e stand-in's open models
-(eval/e2e/provider_server.py: fastembed bge-small-en-v1.5 and ms-marco-MiniLM-L-6-v2) behind
-the request checks of Cohere's v2 /embed and /rerank, so the harness's real Cohere clients
-(contextual-cohere) run with the production model names and settings (embed-v4.0 with
-output_dimension 1536, rerank-v3.5 with max_tokens_per_doc).
+"""Rehearsal and benchmark Cohere v2 stand-in (never shipped): open models behind the request checks
+of Cohere's v2 /embed and /rerank, so the harness's real Cohere clients (contextual-cohere) run
+unchanged. STANDIN_MODELS picks the models:
+- fastembed (default): the e2e stand-in's models (eval/e2e/provider_server.py: bge-small-en-v1.5
+  and ms-marco-MiniLM-L-6-v2, --e2e DIR), with the production model names and settings (embed-v4.0
+  with output_dimension 1536, rerank-v3.5 with max_tokens_per_doc).
+- granite-qwen: granite-embedding-311m-multilingual-r2 (768 dimensions) and Qwen3-Reranker-0.6B
+  on ONNX Runtime (eval/rehearsal/local_models.py, --models DIR from its fetch, --cache DIR for the
+  embedding cache). The harness then uses model names granite-embedding-311m-multilingual-r2 and
+  qwen3-reranker-0.6b with dimensions 768 (no output_dimension is sent for them); other names
+  are answered too and counted as warnings. Cohere's own truncation rules are checked as before;
+  the stand-in's token limits (local_models.py) cut longer texts and count them in --stats.
 
 - Authorization: Bearer <key> is required (401 otherwise). Two keys drive the error-path probes:
   rehearsal-revoked answers 401 (the client must not retry), rehearsal-overloaded answers 503
   with Retry-After: 2 every time (the client must wait 2 s between attempts, then give up).
 - Requests the real API rejects answer 400 with a reason; doubtful rules are counted as warnings.
-- Embeddings of 384 dimensions are zero-padded to output_dimension (cosine order unchanged).
+- Embeddings shorter than output_dimension are zero-padded to it (cosine order unchanged).
 - STANDIN_FAULTS="429:0.04,503:0.02" answers that share of request bodies with the status the
   first time the body is seen (deterministic by body hash); the retry gets a normal answer.
-- Only counts are recorded (in --stats and at GET /), never texts.
+- Only counts are recorded (in --stats and at GET /, the models' own counts under "_models"),
+  never texts.
 
-usage: python -I cohere_standin.py --port 8977 --e2e eval/e2e --stats out.json"""
+usage: python -I cohere_standin.py --port 8977 --e2e eval/e2e --stats out.json
+       STANDIN_MODELS=granite-qwen python -I cohere_standin.py --port 8977 --models DIR --cache DIR --stats out.json"""
 import argparse
 import hashlib
 import json
@@ -38,6 +47,8 @@ OVERLOADED_RETRY_AFTER = "2"
 LOCK = threading.Lock()
 STATE = {"phase": "main", "seen": {}, "faulted": set()}
 STATS = {}
+BACKEND = {"module": None}
+EXPECT = {"embed": None, "rerank": None}  # model names the local models answer to (warnings otherwise)
 
 
 def tokens_estimate(text):
@@ -71,8 +82,12 @@ def save(path):
     if not path:
         return
     tmp = path + ".tmp"
+    out = dict(STATS)
+    module = BACKEND["module"]
+    if module is not None and hasattr(module, "stats"):
+        out["_models"] = module.stats()
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(STATS, f, indent=1)
+        json.dump(out, f, indent=1)
     os.replace(tmp, path)
 
 
@@ -121,6 +136,8 @@ def check_embed(req, st):
     longest = max(tokens_estimate(t) for t in texts)
     if truncate == "NONE" and longest > EMBED_CONTEXT_TOKENS:
         raise Reject(400, "embed: text over the model context with truncate NONE")
+    if EXPECT["embed"] and model != EXPECT["embed"]:
+        bump(st["warnings"], "embed: model is not " + EXPECT["embed"])
     dimension = req.get("output_dimension")
     if dimension is not None:
         if not model.startswith("embed-v4"):
@@ -157,6 +174,8 @@ def check_rerank(req, st):
         raise Reject(400, "rerank: documents must be strings")
     if any(not d.strip() for d in docs):
         bump(st["warnings"], "rerank: empty document")
+    if EXPECT["rerank"] and model != EXPECT["rerank"]:
+        bump(st["warnings"], "rerank: model is not " + EXPECT["rerank"])
     top_n = req.get("top_n")
     if top_n is None:
         st["rerank"]["top_n_missing"] += 1
@@ -209,6 +228,8 @@ def make_handler(base, faults, stats_path):
         def do_GET(self):
             with LOCK:
                 snapshot = json.loads(json.dumps(STATS))
+                if hasattr(base, "stats"):
+                    snapshot["_models"] = base.stats()
             self.reply(200, {"ok": True, "phase": STATE["phase"], "stats": snapshot})
 
         def do_POST(self):
@@ -318,11 +339,28 @@ def make_handler(base, faults, stats_path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8977)
-    parser.add_argument("--e2e", required=True, help="directory holding provider_server.py")
+    parser.add_argument("--e2e", default="", help="directory holding provider_server.py (STANDIN_MODELS=fastembed)")
+    parser.add_argument("--models", default="", help="model files from local_models.py fetch (STANDIN_MODELS=granite-qwen)")
+    parser.add_argument("--cache", default="", help="embedding cache directory (STANDIN_MODELS=granite-qwen)")
     parser.add_argument("--stats", default="")
     args = parser.parse_args()
-    sys.path.insert(0, os.path.abspath(args.e2e))
-    import provider_server as base  # loads the open models
+    kind = os.environ.get("STANDIN_MODELS", "fastembed")
+    if kind == "fastembed":
+        if not args.e2e:
+            parser.error("--e2e is required with STANDIN_MODELS=fastembed")
+        sys.path.insert(0, os.path.abspath(args.e2e))
+        import provider_server as base  # loads the open models
+    elif kind == "granite-qwen":
+        if not args.models:
+            parser.error("--models is required with STANDIN_MODELS=granite-qwen")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import local_models as base
+        base.init(args.models, args.cache)  # loads the models and runs the model-card self-test
+        EXPECT["embed"], EXPECT["rerank"] = base.EMBED_MODEL_NAME, base.RERANK_MODEL_NAME
+    else:
+        raise SystemExit("STANDIN_MODELS must be fastembed or granite-qwen")
+    BACKEND["module"] = base
+    print("stand-in models: %s" % kind, flush=True)
 
     faults = parse_faults(os.environ.get("STANDIN_FAULTS", ""))
     with LOCK:

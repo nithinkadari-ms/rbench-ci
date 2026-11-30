@@ -80,6 +80,7 @@ CROSS_PAGES = 40
 OUT = None
 STAGE = 1
 CHATS, QUESTIONS, STATS = [], [], collections.Counter()
+QIDS = set()
 SHORTFALL = {}  # (source, type) -> questions the source could not supply (a backup source takes them)
 TAT_USED = set()
 
@@ -127,8 +128,19 @@ def add_chat(source, key, files):
 
 
 def add_q(qtype, source, chat, turns, key):
-    QUESTIONS.append(dict(id=f"{qtype}-{source}-{C.h(qtype + source + key)[:10]}", type=qtype, source=source, chat=chat,
-                          stage=STAGE, turns=turns))
+    # The id hashes (type, source, key). The same key can come twice with another chat and gold: a
+    # ViDoRe query picked by the cross-document pass (its own documents) and again from its corpus
+    # pool (the corpus chat). The first keeps the plain id (unchanged for every other case, which the
+    # regression manifest pins); a repeat also hashes its chat, and a counter if that still repeats.
+    qid = f"{qtype}-{source}-{C.h(qtype + source + key)[:10]}"
+    n = 1
+    while qid in QIDS:
+        qid = f"{qtype}-{source}-{C.h(qtype + source + key + '|' + chat + ('' if n == 1 else '|%d' % n))[:10]}"
+        n += 1
+    if n > 1:
+        STATS["repeated_ids_renamed"] += 1
+    QIDS.add(qid)
+    QUESTIONS.append(dict(id=qid, type=qtype, source=source, chat=chat, stage=STAGE, turns=turns))
     STATS[f"{qtype}:{source}"] += 1
 
 

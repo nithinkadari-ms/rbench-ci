@@ -3,7 +3,8 @@ per check and per question; never file text, answers or error bodies). Exits 1 w
 the client path fails; wrong answers of the small stand-in model never fail the run.
 
 usage: python -I summarize.py cohere OUT_DIR
-       python -I summarize.py agent OUT_DIR"""
+       python -I summarize.py agent OUT_DIR
+       python -I summarize.py local-standin STATS_JSON [LABEL]   (one line of counts, never fails)"""
 import json
 import os
 import re
@@ -249,7 +250,29 @@ def agent(out):
     return r.done()
 
 
+def local_standin(path, label):
+    """The open-model stand-in's counts in an evidence run job: calls, inputs, truncations, seconds."""
+    s = load(path)
+    if not s:
+        print("%s: no stand-in stats" % label)
+        return 0
+    m, main = s.get("_models") or {}, s.get("main") or {}
+    models = m.get("models") or {}
+    e, r = m.get("embed") or {}, m.get("rerank") or {}
+    print("%s local models (load %s s, %s threads): embed %s calls, %s inputs (%s computed, %s cached, %s truncated at %s tokens), %s s; "
+          "rerank %s calls, %s pairs (%s computed, %s cached, %s truncated at %s tokens), %s s, %s s waiting; "
+          "HTTP %s; rejected %s; warnings %s"
+          % (label, m.get("load_seconds"), m.get("threads"), e.get("calls"), e.get("inputs"), e.get("computed"), e.get("cache_hits"),
+             e.get("truncated"), (models.get("embed") or {}).get("max_tokens"), e.get("seconds"),
+             r.get("calls"), r.get("inputs"), r.get("computed"), r.get("cache_hits"), r.get("truncated"),
+             (models.get("rerank") or {}).get("max_pair_tokens"), r.get("seconds"), r.get("wait_seconds"),
+             json.dumps(main.get("status")), json.dumps(main.get("rejected")), json.dumps(main.get("warnings"))))
+    return 0
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "local-standin":
+        return local_standin(sys.argv[2], "shard " + sys.argv[3] if len(sys.argv) > 3 else "stand-in")
     if len(sys.argv) < 3 or sys.argv[1] not in ("cohere", "agent"):
         print(__doc__)
         return 2

@@ -328,6 +328,9 @@ jobs:
             echo "CONTEXTUAL__PROVIDERS__RERANK__BASE_URL=http://127.0.0.1:8977"
             echo "CONTEXTUAL__PROVIDERS__RERANK__MODEL=qwen3-reranker-0.6b"
             echo "CONTEXTUAL__PROVIDERS__RERANK__TIMEOUT_SECS=1800"
+            # CPU runtime only: rerank at most 50 candidates (default 150), about 2.5 s per pair on 4 cores.
+            # Local results are for branch-vs-branch comparison only, never against Cohere runs.
+            echo "CONTEXTUAL__RETRIEVAL__RERANK_CAP=50"
           } >> "$GITHUB_ENV"
           echo "Cohere stand-in with open models on 127.0.0.1:8977"
       - name: Run

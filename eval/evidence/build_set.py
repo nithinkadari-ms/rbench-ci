@@ -510,7 +510,10 @@ def vidore(quota):
             if any(d not in name_of for d, _ in rs):
                 continue
             types = " ".join(str(t).lower() for t in q.get("query_types") or [])
-            content = " ".join(str(c).lower() for c in (q.get("content_type") or [])) + " " + " ".join(qcontent[q["query_id"]])
+            # Sorted: a set's order follows the per-process string hash seed, so the notes (part of
+            # the gold, which the regression manifest pins by hash) changed between runs whenever a
+            # query's qrels named two or more content types.
+            content = " ".join(str(c).lower() for c in (q.get("content_type") or [])) + " " + " ".join(sorted(qcontent[q["query_id"]]))
             lang = (q.get("language") or "english").lower()
             ndocs = len({d for d, _ in rs})
             g = dict(grading="judge", answers=[q["answer"]], pages=[[name_of[d], p] for d, p in sorted(set(rs))],

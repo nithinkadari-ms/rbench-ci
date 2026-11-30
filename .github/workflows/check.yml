@@ -1,0 +1,92 @@
+name: check
+
+# Compile-only gate: format, then compile every crate and every test target with clippy, without
+# running any test. Meant to run before the full build so a branch reaches the long test run only
+# once it compiles cleanly. Output is the short message format (file:line and the message); the
+# full log and a rustfmt patch, if any, leave the runner AES-encrypted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository to check"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: check-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+
+      - name: Format
+        id: fmt
+        run: |
+          if ! cargo fmt --all -- --check > /dev/null 2>&1; then
+            cargo fmt --all
+            git diff > fmt.patch
+            git checkout -- .
+            echo "::error::cargo fmt changes needed (see fmt-patch artifact)"
+            exit 1
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          shared-key: check
+          cache-on-failure: true
+
+      - name: Compile everything (clippy, all targets, no tests run)
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          if cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings > clippy.log 2>&1; then
+            echo "compile and lint: clean" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            grep -E '^(error|warning)' clippy.log | grep -vE '^warning: build failed|aborting due to' | sort | uniq | head -200
+            n=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' clippy.log || true)
+            echo "compile and lint: $n errors" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Encrypt results
+        if: failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          files=""
+          for f in fmt.patch clippy.log; do [ -e "$f" ] && files="$files $f"; done
+          if [ -n "$files" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - $files | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/check.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: check-results
+          path: ${{ runner.temp }}/check.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 3

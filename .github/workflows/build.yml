@@ -245,6 +245,10 @@ jobs:
           CONTEXTUAL_TEST_POSTGRES_TLS_URL: postgres://contextual:contextual@localhost:5433/contextual_test
           CONTEXTUAL_TEST_POSTGRES_TLS_CERTS: ${{ runner.temp }}/pg-tls
           CONTEXTUAL_REQUIRE_POSTGRES_TLS: "1"
+          # The models are fetched before this step: a model-gated test that finds none fails
+          # instead of passing as skipped.
+          CONTEXTUAL_REQUIRE_CORPUS: "1"
+          CONTEXTUAL_REQUIRE_MODELS: "1"
         run: |
           status=0
           cargo test --workspace --all-features --no-fail-fast || status=1
@@ -494,6 +498,8 @@ jobs:
           CONTEXTUAL_DOCX_RENDERER: ${{ runner.temp }}/renderers/wordcraft-cli
           CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
           CONTEXTUAL_REQUIRE_RENDERERS: "1"
+          # The corpus is cloned before this step: the corpus test fails instead of skipping.
+          CONTEXTUAL_REQUIRE_CORPUS: "1"
         run: |
           status=0
           cargo test -p contextual-worker --test render -- --nocapture || status=1

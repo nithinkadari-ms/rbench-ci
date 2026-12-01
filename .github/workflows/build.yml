@@ -258,7 +258,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: success() || failure()
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.1
 
       - uses: actions/cache/restore@v4
         id: renderers-cache
@@ -499,7 +499,7 @@ jobs:
           CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
           CONTEXTUAL_REQUIRE_RENDERERS: "1"
           # The corpus is cloned before this step: the corpus test fails instead of skipping.
-          CONTEXTUAL_REQUIRE_CORPUS: "1"
+          CONTEXTUAL_REQUIRE_CORPUS_EVAL: "1"
         run: |
           status=0
           cargo test -p contextual-worker --test render -- --nocapture || status=1

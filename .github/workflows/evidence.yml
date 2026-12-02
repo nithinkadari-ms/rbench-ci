@@ -27,7 +27,7 @@ on:
         type: choice
         options: [smoke, rest, all, regression, grade, data]
       types:
-        description: "Empty = stage 1 (discovery set, ~13 per type); a comma list of case types = stage 2 (n per type, other documents)"
+        description: "Empty = stage 1 (discovery set, ~13 per type); a comma list of case types = stage 2 (n per type, other documents); stage3:a,b = stage 3 (new sources) for those types"
         required: false
         default: ""
         type: string
@@ -157,7 +157,10 @@ jobs:
           E2E_MODE: full
         run: |
           pip install --quiet -r eval/e2e/requirements.txt Pillow==10.4.0 python-docx==1.1.2 python-pptx==1.0.2
-          python -I eval/evidence/build_set.py "$EVID" --stage "${{ inputs.types != '' && '2' || '1' }}" --types "${{ inputs.types }}" --n "${{ inputs.n }}"
+          types="${{ inputs.types }}"; stage="${{ inputs.types != '' && '2' || '1' }}"
+          # "stage3:a,b" builds stage 3 (new sources only, never used by stages 1-2) for types a,b.
+          case "$types" in stage3:*) stage=3; types="${types#stage3:}";; esac
+          python -I eval/evidence/build_set.py "$EVID" --stage "$stage" --types "$types" --n "${{ inputs.n }}"
           du -sh "$EVID"
       - name: Encrypt
         env:

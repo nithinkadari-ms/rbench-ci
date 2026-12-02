@@ -3,7 +3,8 @@
 usage: python -I build_set.py OUT [--stage 1|2] [--types a,b] [--n N]
 
 Stage 1 takes about 13 questions per type; stage 2 takes N more per listed type from other
-documents. Documents are split by a fixed hash: stage 1 uses bucket 0 of sha1("evid-stage:" + key)
+documents; stage 3 takes N per listed type from the new sources in MIX3 (WikiTableQuestions,
+TableBench, FinQA, MMLongBench-Doc, TAT-DQA dev pairs, DUDE pairs), never used by stages 1-2. Documents are split by a fixed hash: stage 1 uses bucket 0 of sha1("evid-stage:" + key)
 mod 5, stage 2 buckets 1-4 (ViDoRe documents: mod 2), so the stages never share a document. Sets the
 harness was tuned on contribute only their held-out split (sha1(set:doc) mod 10 >= 3, the split
 rule of the end-to-end benchmark, with its document ids).
@@ -59,9 +60,10 @@ MIX = {
     "injection": {"traps": 12},
     "followup": {"tatdqa": 2, "dude": 1, "qasper": 1},
 }
-STAGE1_MIX = MIX.copy()  # The stage-1 regression manifest pins its original source mix.
-MIX.update(long_document={"mmlongbench": 80}, tables_math={"finqa": 80},
-           spreadsheets={"wikitable": 50, "tablebench": 30}, multi_doc={"tatpairs": 40, "dudepairs": 40})
+# Stage 3 (new question sources, never used by stages 1 and 2, which the regression manifest pins):
+# the types below take their questions from these sources instead; other types keep MIX.
+MIX3 = dict(MIX, long_document={"mmlongbench": 80}, tables_math={"finqa": 80},
+            spreadsheets={"wikitable": 50, "tablebench": 30}, multi_doc={"tatpairs_dev": 40, "dudepairs": 40})
 LICENCES = {
     "dude": ("DUDE (val split, held-out documents)", "CC BY 4.0 (annotations); documents from public web sources", "zenodo 7763635 + HF jordyvl/DUDE_loader"),
     "qasper": ("QASPER (test, held-out papers)", "CC BY 4.0 (annotations); arXiv papers under their own licences", "allenai qasper S3 + export.arxiv.org"),
@@ -77,7 +79,7 @@ LICENCES = {
     "traps": ("own hidden-text / injection trap files (generated in the job)", "ours", "eval/evidence/traps.py"),
     "wikitable": ("WikiTableQuestions v1.0.2 (unseen tables, internal testing only)", "CC BY-SA 4.0", "GitHub ppasupat/WikiTableQuestions"),
     "tablebench": ("TableBench (data analysis, internal testing only)", "Apache-2.0", "HF Multilingual-Multimodal-NLP/TableBench"),
-    "tatpairs": ("TAT-DQA (test for stage 1; dev for stage 2; internal testing only)", "CC BY 4.0", "HF next-tat/TAT-DQA"),
+    "tatpairs": ("TAT-DQA (stages 1-2: test, held-out documents, two reports per chat; stage 3: dev split; internal testing only)", "CC BY 4.0", "HF next-tat/TAT-DQA"),
     "dudepairs": ("DUDE (train PDFs, held-out documents, internal testing only)",
                   "CC BY 4.0 (annotations); PDFs subject to their source terms", "Zenodo 7763635 + HF jordyvl/DUDE_loader"),
     "finqa": ("FinQA (public test, internal testing only)", "MIT (FinQA release); CDLA-Permissive (FinTabNet tables)", "GitHub czyssrs/FinQA"),
@@ -1238,7 +1240,55 @@ def add_pair(source, key, files, questions, parts, description, label):
 
 
 def tatpairs(quota):
-    """Two-report chats with one grounded question per report."""
+    """Two-report chats (backup for multi-document questions): one question about each report,
+    asked together; the agent must keep the reports apart."""
+    n = quota.get("multi_doc", 0)
+    if n <= 0:
+        return
+    gold_raw = C.http_get(D.TAT + "tatdqa_dataset_test_gold.json", timeout=120).json()
+    zp = C.http_get(D.TAT + "tatdqa_docs_test.zip", os.path.join(OUT, "_tat.zip"))
+    docs = [d for d in sorted(gold_raw, key=lambda x: C.h("evid:tatpair:" + x["doc"]["uid"]))
+            if d["doc"]["uid"] not in TAT_USED and held("tatdqa", "tat_" + C.h(d["doc"]["uid"])[:14])
+            and stage_ok("tat_" + C.h(d["doc"]["uid"])[:14])]
+    taken = 0
+    with zipfile.ZipFile(zp) as z:
+        names = z.namelist()
+        ready = []
+        for doc in docs:
+            if taken >= n:
+                break
+            uid = doc["doc"]["uid"]
+            pdfs = [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".pdf")]
+            qs = [q for q in sorted(doc["questions"], key=lambda q: C.h("tp:" + q["uid"])) if q.get("answer_type") in ("arithmetic", "span")]
+            if not pdfs or not qs:
+                continue
+            blocks = {}
+            for jn in [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".json")]:
+                try:
+                    D.ocr_blocks(json.loads(z.read(jn).decode("utf-8")), blocks)
+                except Exception:
+                    pass
+            ready.append((uid, z.read(pdfs[0]), qs[0], blocks))
+            if len(ready) == 2:
+                (ua, da, qa, ba), (ub, db, qb, bb) = ready
+                ready = []
+                na, nb = safe(f"annual_report_{ua[:8]}.pdf"), safe(f"annual_report_{ub[:8]}.pdf")
+                chat, fnames = add_chat("tatpairs", ua + ub, [(na, da), (nb, db)])
+                ga, gb = tat_gold(qa, ba, fnames[0]), tat_gold(qb, bb, fnames[1])
+                question = (f"This chat has two annual reports, {fnames[0]} and {fnames[1]}. "
+                            f"For {fnames[0]}: {qa['question']} For {fnames[1]}: {qb['question']} "
+                            "Answer both, naming the report each answer comes from.")
+                add_q("multi_doc", "tatpairs", chat, [turn(question, grading="multi", parts=[ga, gb],
+                                                           answers=[f"{fnames[0]}: {ga['answers'][0]}", f"{fnames[1]}: {gb['answers'][0]}"],
+                                                           evidence=ga["evidence"] + gb["evidence"], files=fnames,
+                                                           notes="two questions, one per report; both answers are required")], ua + ub)
+                taken += 1
+    os.remove(zp)
+    C.log("tatpairs taken", taken, "of", n)
+
+
+def tatpairs_dev(quota):
+    """Stage 3 only: two-report chats from the TAT-DQA dev split, one grounded question per report."""
     n = quota.get("multi_doc", 0)
     if n <= 0:
         return
@@ -1358,10 +1408,10 @@ def dudepairs(quota):
 
 
 SOURCES = dict(traps=traps, chartqa=chartqa, cord=cord, docvqa=docvqa, tatdqa=tatdqa, cuad=cuad, qasper=qasper, ocb=ocb,
-               infovqa=infovqa, longdoc=longdoc, vidore=vidore, dudepairs=dudepairs, tatpairs=tatpairs, dude=dude,
+               infovqa=infovqa, longdoc=longdoc, vidore=vidore, dudepairs=dudepairs, tatpairs_dev=tatpairs_dev, tatpairs=tatpairs, dude=dude,
                tablebench=tablebench, wikitable=wikitable, finqa=finqa, mmlongbench=mmlongbench)
 BACKUP = {("ocb", "slides_visual"): "infovqa", ("vidore", "multi_doc"): "tatpairs", ("vidore", "list_all"): "dude",
-          ("ocb", "spreadsheets"): None, ("tablebench", "spreadsheets"): "wikitable", ("dudepairs", "multi_doc"): "tatpairs"}
+          ("ocb", "spreadsheets"): None, ("tablebench", "spreadsheets"): "wikitable", ("dudepairs", "multi_doc"): "tatpairs_dev"}
 
 
 def main():
@@ -1378,7 +1428,7 @@ def main():
     want = {}
     for t in types:
         total = STAGE1[t] if STAGE == 1 else (max(1, round(args.n / 3)) if t == "followup" else args.n)
-        mix = (STAGE1_MIX if STAGE == 1 else MIX)[t]
+        mix = (MIX3 if STAGE == 3 else MIX)[t]
         s = sum(mix.values())
         parts = {src: int(total * v / s) for src, v in mix.items()}
         for src in sorted(mix, key=lambda x: -mix[x]):
@@ -1400,7 +1450,9 @@ def main():
             except Exception as e:  # one unavailable source must not stop the others
                 failed.append(src)
                 for qtype, k in quota.items():
-                    SHORTFALL[(src, qtype)] = max(0, k - STATS[f"{qtype}:{src}"])
+                    # Stage 3 counts only what the failed source did not build; stages 1-2 keep the
+                    # original rule so the regression manifest rebuilds the same backup questions.
+                    SHORTFALL[(src, qtype)] = max(0, k - STATS[f"{qtype}:{src}"]) if STAGE == 3 else k
                 C.log("SOURCE FAILED", src, type(e).__name__)
     for d in ("_hf",):
         shutil.rmtree(os.path.join(OUT, d), ignore_errors=True)

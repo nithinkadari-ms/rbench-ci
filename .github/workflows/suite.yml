@@ -1,15 +1,17 @@
 name: suite
 
-# Publishes a frozen, verified question suite as an `evid-data` artifact, so an evidence run can use
-# it with `data_run` (the run job decrypts evid-data.tgz.enc exactly as for a built set). The suite
-# is uploaded beforehand, encrypted with the artifact key, as an asset of a DRAFT release (visible to
-# repository members only); delete the draft when the suite is retired.
+# Publishes a frozen, verified question suite as an `evid-data` artifact, so an evidence run can
+# use it with `data_run` (the run job decrypts evid-data.tgz.enc exactly as for a built set).
+# The suite's selection (questions, chats, corrected keys, file hashes; encrypted with the
+# artifact key) is an asset of a DRAFT release (visible to repository members only); the files
+# come from the evid-data artifacts of the build runs the selection lists, checked by hash.
+# Delete the draft release when the suite is retired.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Draft release tag holding evid-data.tgz.enc"
+        description: "Draft release tag holding selection.json.enc"
         required: true
         type: string
 
@@ -20,27 +22,47 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - name: Download the encrypted suite
+      - uses: actions/checkout@v4
+      - name: Selection
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          mkdir -p "$RUNNER_TEMP/suite"
-          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p evid-data.tgz.enc -D "$RUNNER_TEMP/suite"
-          ls -la "$RUNNER_TEMP/suite"
-      - name: Check it decrypts
-        env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           set -e
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/suite/evid-data.tgz.enc" | tar tzf - > "$RUNNER_TEMP/list.txt"
-          grep -c . "$RUNNER_TEMP/list.txt"
-          grep -qx "./questions.jsonl" "$RUNNER_TEMP/list.txt" && grep -qx "./chats.jsonl" "$RUNNER_TEMP/list.txt"
-          echo "suite decrypts; files listed: $(wc -l < "$RUNNER_TEMP/list.txt")"
+          mkdir -p "$RUNNER_TEMP/sel"
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p selection.json.enc -D "$RUNNER_TEMP/sel"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/sel/selection.json.enc" -out "$RUNNER_TEMP/sel/selection.json"
+          python3 -c "import json,sys; print(' '.join(str(r) for r in json.load(open(sys.argv[1]))['runs']))" "$RUNNER_TEMP/sel/selection.json" > "$RUNNER_TEMP/sel/runs.txt"
+          echo "runs: $(cat "$RUNNER_TEMP/sel/runs.txt")"
+      - name: Source data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          i=0
+          for r in $(cat "$RUNNER_TEMP/sel/runs.txt"); do
+            gh run download "$r" -R "${{ github.repository }}" -n evid-data -D "$RUNNER_TEMP/dl/$i"
+            mkdir -p "$RUNNER_TEMP/data/$i"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/dl/$i/evid-data.tgz.enc" | tar xzf - -C "$RUNNER_TEMP/data/$i"
+            rm -rf "$RUNNER_TEMP/dl/$i"
+            i=$((i + 1))
+          done
+          du -sh "$RUNNER_TEMP/data"
+      - name: Assemble
+        run: |
+          set -e
+          dirs=""; for d in $(ls "$RUNNER_TEMP/data" | sort -n); do dirs="$dirs $RUNNER_TEMP/data/$d"; done
+          python3 -I eval/evidence/assemble_suite.py "$RUNNER_TEMP/sel/selection.json" "$RUNNER_TEMP/suite" $dirs
+          rm -rf "$RUNNER_TEMP/data" "$RUNNER_TEMP/sel/selection.json"
+      - name: Encrypt
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: tar czf - -C "$RUNNER_TEMP/suite" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/evid-data.tgz.enc"
       - uses: actions/upload-artifact@v4
         with:
           name: evid-data
-          path: ${{ runner.temp }}/suite/evid-data.tgz.enc
+          path: ${{ runner.temp }}/evid-data.tgz.enc
           retention-days: 30

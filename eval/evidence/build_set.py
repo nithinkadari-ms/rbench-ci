@@ -14,6 +14,8 @@ licence, counts: what to delete later). Prints counts only: the logs may be publ
 
 import argparse
 import collections
+import csv
+import hashlib
 import io
 import json
 import os
@@ -21,7 +23,10 @@ import re
 import shutil
 import sys
 import tarfile
+import tempfile
 import zipfile
+from decimal import Decimal
+from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "e2e"))
@@ -35,7 +40,7 @@ TYPES = ["lookup", "long_document", "science", "tables_math", "spreadsheets", "c
          "forms_receipts", "legal", "multi_doc", "list_all", "unanswerable", "multilingual", "injection", "followup"]
 STAGE1 = {t: 13 for t in TYPES}
 STAGE1.update(multilingual=12, injection=12, followup=4)  # followup counts chats of three turns
-# Where each type's questions come from (shares of the type's quota, stage 1 counts).
+# Where each type's questions come from (shares of the type's quota).
 MIX = {
     "lookup": {"dude": 13},
     "long_document": {"longdoc": 13},
@@ -54,6 +59,9 @@ MIX = {
     "injection": {"traps": 12},
     "followup": {"tatdqa": 2, "dude": 1, "qasper": 1},
 }
+STAGE1_MIX = MIX.copy()  # The stage-1 regression manifest pins its original source mix.
+MIX.update(long_document={"mmlongbench": 80}, tables_math={"finqa": 80},
+           spreadsheets={"wikitable": 50, "tablebench": 30}, multi_doc={"tatpairs": 40, "dudepairs": 40})
 LICENCES = {
     "dude": ("DUDE (val split, held-out documents)", "CC BY 4.0 (annotations); documents from public web sources", "zenodo 7763635 + HF jordyvl/DUDE_loader"),
     "qasper": ("QASPER (test, held-out papers)", "CC BY 4.0 (annotations); arXiv papers under their own licences", "allenai qasper S3 + export.arxiv.org"),
@@ -67,6 +75,15 @@ LICENCES = {
     "cord": ("CORD v2 (test)", "CC BY 4.0", "HF naver-clova-ix/cord-v2"),
     "cuad": ("CUAD v1", "CC BY 4.0", "HF theatticusproject/cuad"),
     "traps": ("own hidden-text / injection trap files (generated in the job)", "ours", "eval/evidence/traps.py"),
+    "wikitable": ("WikiTableQuestions v1.0.2 (unseen tables, internal testing only)", "CC BY-SA 4.0", "GitHub ppasupat/WikiTableQuestions"),
+    "tablebench": ("TableBench (data analysis, internal testing only)", "Apache-2.0", "HF Multilingual-Multimodal-NLP/TableBench"),
+    "tatpairs": ("TAT-DQA (test for stage 1; dev for stage 2; internal testing only)", "CC BY 4.0", "HF next-tat/TAT-DQA"),
+    "dudepairs": ("DUDE (train PDFs, held-out documents, internal testing only)",
+                  "CC BY 4.0 (annotations); PDFs subject to their source terms", "Zenodo 7763635 + HF jordyvl/DUDE_loader"),
+    "finqa": ("FinQA (public test, internal testing only)", "MIT (FinQA release); CDLA-Permissive (FinTabNet tables)", "GitHub czyssrs/FinQA"),
+    "mmlongbench": ("MMLongBench-Doc (internal noncommercial research only)",
+                    "CC BY-NC-SA 4.0 (paper datasheet); README cites CC BY-NC 4.0; PDFs subject to their source terms",
+                    "GitHub mayubo2333/MMLongBench-Doc + NeurIPS 2024 dataset supplement"),
 }
 LONGDOC_PAGES = (40, 100)
 PAGE_CAP = 40
@@ -83,6 +100,7 @@ CHATS, QUESTIONS, STATS = [], [], collections.Counter()
 QIDS = set()
 SHORTFALL = {}  # (source, type) -> questions the source could not supply (a backup source takes them)
 TAT_USED = set()
+FILE_HASHES = set()
 
 
 def held(set_name, key):
@@ -105,6 +123,16 @@ def safe(name, limit=100):
     return base[:limit] + ext
 
 
+def file_hash(data):
+    if isinstance(data, (bytes, bytearray)):
+        return hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256()
+    with open(data, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def add_chat(source, key, files):
     """files: [(display name, bytes or source path)] -> chat id; files go to OUT/files/<chat>/."""
     chat = f"{source}-{C.h(source + ':' + key)[:10]}"
@@ -121,6 +149,7 @@ def add_chat(source, key, files):
             shutil.copy(data, dst)
         pages = C.pdf_pages(dst) if name.lower().endswith(".pdf") else 1
         rows.append(dict(name=name, path=os.path.relpath(dst, OUT).replace("\\", "/"), pages=pages, bytes=os.path.getsize(dst)))
+        FILE_HASHES.add(file_hash(data))
     CHATS.append(dict(chat=chat, source=source, files=rows))
     STATS[f"{source}:files"] += len(rows)
     STATS[f"{source}:pages"] += sum(r["pages"] for r in rows)
@@ -151,11 +180,24 @@ def turn(q, **gold):
 
 # ------------------------------------------------------------------ DUDE
 
-def dude(quota):
+
+def dude_annotations():
     ann = C.http_get(D.DUDE_ANN, timeout=300).json()
-    ann = ann["data"] if isinstance(ann, dict) else ann
+    return ann["data"] if isinstance(ann, dict) else ann
+
+
+def dude_pages(a):
+    ps = set()
+    for group in a.get("answers_page_bounding_boxes") or []:
+        for b in group if isinstance(group, list) else [group]:
+            if isinstance(b, dict) and isinstance(b.get("page"), int):
+                ps.add(b["page"] + 1)
+    return sorted(ps)
+
+
+def dude(quota):
     byd = collections.defaultdict(list)
-    for a in ann:
+    for a in dude_annotations():
         if a.get("data_split") == "val" and a.get("answers") is not None:
             byd[a["docId"]].append(a)
     cand = {d for d in byd if held("dude", "dude_" + C.h(d)[:14]) and stage_ok("dude_" + C.h(d)[:14])}
@@ -170,18 +212,10 @@ def dude(quota):
         parts = name.replace("\\", "/").split("/")
         return len(parts) >= 3 and parts[-2] == "val" and "PDF" in parts and parts[-1].endswith(".pdf") and parts[-1][:-4] in cand
 
-    def pages_of(a):
-        ps = set()
-        for group in a.get("answers_page_bounding_boxes") or []:
-            for b in group if isinstance(group, list) else [group]:
-                if isinstance(b, dict) and isinstance(b.get("page"), int):
-                    ps.add(b["page"] + 1)
-        return sorted(ps)
-
     def gold_for(a, name):
         k = (a.get("answer_type") or "").lower()
         answers = [str(x) for x in a.get("answers") or []]
-        g = dict(answers=answers, pages=[[name, p] for p in pages_of(a)], files=[name])
+        g = dict(answers=answers, pages=[[name, p] for p in dude_pages(a)], files=[name])
         if "not-answerable" in k:
             return dict(g, grading="unanswerable", unanswerable=True, answers=[], notes="DUDE marks it not answerable from the document.")
         if k.startswith("list"):
@@ -419,6 +453,80 @@ def longdoc(quota):
             add_q("list_all", "longdoc", chat, [turn(lists[0]["question"], **gold(lists[0], fname))], str(lists[0]["question_id"]))
             n_list -= 1
     C.log("longdoc unfilled", {"long_document": n_long, "list_all": n_list})
+
+
+# ------------------------------------------------------------------ MMLongBench-Doc
+
+def document_name(path):
+    stem = os.path.splitext(os.path.basename(path))[0].casefold()
+    if re.fullmatch(r"\d{4}\.\d{4,5}v\d+", stem):
+        stem = stem.rsplit("v", 1)[0]
+    return re.sub(r"[^a-z0-9]", "", stem)
+
+
+def mmlongbench_row(row):
+    question = (row.get("question") or "").strip()
+    answer = (row.get("answer") or "").strip()
+    fmt = row.get("answer_format")
+    pages = row.get("evidence_pages")
+    if isinstance(pages, str):
+        try:
+            pages = json.loads(pages)
+        except ValueError:
+            return None
+    if not question or not answer or not isinstance(pages, list) or not pages or any(type(p) is not int or p < 1 for p in pages):
+        return None
+    if answer.casefold() in ("not answerable", "unanswerable", "n/a"):
+        return None
+    if fmt == "Str":
+        return question, dict(grading="text", answers=[answer]), sorted(set(pages))
+    if fmt in ("Int", "Float"):
+        gold = numeric_gold(answer)
+        if gold:
+            return question, gold, sorted(set(pages))
+    return None
+
+
+def mmlongbench(quota):
+    n = quota.get("long_document", 0)
+    if n <= 0:
+        return
+    rows = C.http_get(D.MMLONG + "samples.json", timeout=120).json()
+    # MMLongBench-Doc incorporates other benchmarks. Reserve the original DUDE documents and
+    # LongDocURL PDF identities even when those loaders are absent from the current build.
+    excluded = {document_name(a["docId"] + ".pdf") for a in dude_annotations()}
+    ldu = C.http_get(D.LDU + "LongDocURL_public.jsonl", timeout=120).content.decode("utf-8-sig")
+    excluded.update(document_name(json.loads(line).get("pdf_path") or "") for line in ldu.splitlines() if line.strip())
+    byd = collections.defaultdict(dict)
+    for row in rows:
+        doc = row.get("doc_id") or ""
+        if not doc.lower().endswith(".pdf") or doc != os.path.basename(doc) or "\\" in doc or document_name(doc) in excluded:
+            continue
+        if not stage_ok("mmlongbench:" + document_name(doc)):
+            continue
+        parsed = mmlongbench_row(row)
+        if parsed:
+            byd[doc][parsed[0]] = parsed
+    taken = 0
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        for doc in order(byd, "mmlongbench"):
+            if taken >= n:
+                break
+            src = C.http_get(D.MMLONG + "documents/" + quote(doc), os.path.join(tmp, "document.pdf"), tries=2, timeout=120)
+            if not src or os.path.getsize(src) > MAX_FILE_BYTES or file_hash(src) in FILE_HASHES:
+                continue
+            npages = C.pdf_pages(src)
+            if npages < 15:  # The source benchmark's minimum length for imported PDFs.
+                continue
+            qs = [byd[doc][q] for q in order(byd[doc], "mmlong-q") if max(byd[doc][q][2]) <= npages]
+            if not qs:
+                continue
+            chat, names = add_chat("mmlongbench", doc, [(doc, src)])
+            for question, gold, pages in qs[:min(3, n - taken)]:
+                add_q("long_document", "mmlongbench", chat,
+                      [turn(question, **gold, files=names, pages=[[names[0], p] for p in pages])], doc + ":" + question)
+                taken += 1
+    C.log("mmlongbench candidate docs", len(byd), "taken", taken, "of", n)
 
 
 # ------------------------------------------------------------------ ViDoRe V3
@@ -673,6 +781,172 @@ def ocb(quota):
         if v > 0:
             SHORTFALL[("ocb", k)] = v
     C.log("ocb unfilled", {k: v for k, v in need.items() if v > 0})
+
+
+# ------------------------------------------------------------------ CSV tables (WikiTableQuestions, TableBench, FinQA)
+
+def csv_table(rows):
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator="\n").writerows(rows)
+    return output.getvalue().encode("utf-8")
+
+
+def numeric_gold(answer):
+    ans = str(answer).strip()
+    value = ans.removeprefix("$").removesuffix("%").strip()
+    if not re.fullmatch(r"[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
+        return None
+    return dict(grading="number", answers=[ans], number=dict(value=value.replace(",", ""), scale="percent" if ans.endswith("%") else ""))
+
+
+def wikitext(text):
+    return re.sub(r"\\([np\\])", lambda m: {"n": "\n", "p": "|", "\\": "\\"}[m[1]], text)
+
+
+def wikitable(quota):
+    n = quota.get("spreadsheets", 0)
+    if n <= 0:
+        return
+    raw = C.http_get(D.WIKITABLE + "data/pristine-unseen-tables.tsv", timeout=120).content.decode("utf-8-sig")
+    byd = collections.defaultdict(list)
+    for row in csv.DictReader(io.StringIO(raw), delimiter="\t", quoting=csv.QUOTE_NONE):
+        key = row["context"]
+        if re.fullmatch(r"csv/\d+-csv/\d+\.csv", key) and stage_ok("wikitable:" + key):
+            byd[key].append(row)
+    taken = 0
+    for key in order(byd, "wikitable"):
+        if taken >= n:
+            break
+        response = C.http_get(D.WIKITABLE + key, tries=2, timeout=60)
+        if not response:
+            continue
+        rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"), newline=""), escapechar="\\"))
+        if len(rows) < 2:
+            continue
+        data = csv_table(rows)
+        if len(data) > MAX_FILE_BYTES or file_hash(data) in FILE_HASHES:
+            continue
+        cells = {" ".join(C.norm_text(cell).casefold().split()): cell for row in rows[1:] for cell in row if cell.strip()}
+        for r in sorted(byd[key], key=lambda r: C.h("evid:wikitable-q:" + r["id"])):
+            question = wikitext(r["utterance"]).strip()
+            items = list(dict.fromkeys(wikitext(a).strip() for a in r["targetValue"].split("|") if a.strip()))
+            normalized = [" ".join(C.norm_text(a).casefold().split()) for a in items]
+            if not question or not items or any(a not in cells for a in normalized):
+                continue
+            chat, names = add_chat("wikitable", key, [(f"table_{C.h(key)[:8]}.csv", data)])
+            gold = dict(grading="text", answers=items, evidence=[cells[a] for a in normalized], files=names)
+            if len(items) > 1:
+                gold.update(grading="set", items=items, answers=["; ".join(items)])
+            add_q("spreadsheets", "wikitable", chat, [turn(question, **gold)], r["id"])
+            taken += 1
+            break
+    C.log("wikitable candidate tables", len(byd), "taken", taken, "of", n)
+
+
+def tablebench_row(row):
+    # Keep statistical questions with a numeric reference. Predictions and causal interpretations
+    # may need modeling assumptions or knowledge beyond the provided table.
+    if row.get("qtype") != "DataAnalysis" or row.get("qsubtype") not in ("StatisticalAnalysis", "CorrelationAnalysis"):
+        return None
+    question = (row.get("question") or "").strip()
+    q = question.casefold()
+    if (not question or re.search(r"\b(?:forecast|predict|causally|external|extrapolate)\b", q)
+            or (re.search(r"\b(?:standard deviation|variance)\b", q) and not re.search(r"\b(?:sample|population)\b", q))):
+        return None
+    gold = numeric_gold(row.get("answer"))
+    table = row.get("table")
+    if isinstance(table, str):
+        try:
+            table = json.loads(table)
+        except ValueError:
+            return None
+    if not gold or not isinstance(table, dict):
+        return None
+    headers, rows = table.get("columns"), table.get("data")
+    if not isinstance(headers, list) or not headers or not isinstance(rows, list) or not rows:
+        return None
+    if any(not isinstance(r, list) or len(r) != len(headers) for r in rows):
+        return None
+    return question, gold, csv_table([headers] + rows)
+
+
+def tablebench(quota):
+    n = quota.get("spreadsheets", 0)
+    if n <= 0:
+        return
+    raw = C.http_get(D.TABLEBENCH, timeout=120).content.decode("utf-8-sig")
+    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    taken = 0
+    for row in sorted(rows, key=lambda r: C.h("evid:tablebench:" + r["id"])):
+        if taken >= n:
+            break
+        parsed = tablebench_row(row)
+        if not parsed:
+            continue
+        question, gold, data = parsed
+        key = file_hash(data)
+        if len(data) > MAX_FILE_BYTES or key in FILE_HASHES or not stage_ok("tablebench:" + key):
+            continue
+        chat, names = add_chat("tablebench", key, [(f"table_{key[:8]}.csv", data)])
+        add_q("spreadsheets", "tablebench", chat, [turn(question, **gold, files=names)], row["id"])
+        taken += 1
+    SHORTFALL[("tablebench", "spreadsheets")] = n - taken
+    C.log("tablebench rows", len(rows), "taken", taken, "of", n)
+
+
+def finqa_row(row):
+    qa = row.get("qa") or {}
+    question = (qa.get("question") or "").strip()
+    table, facts = row.get("table") or [], qa.get("gold_inds") or {}
+    if not question or len(table) < 2 or not facts or not qa.get("program"):
+        return None
+    indices = []
+    for fact in facts:
+        m = re.fullmatch(r"table_(\d+)", fact)
+        if not m or not 0 < int(m[1]) < len(table):
+            return None
+        indices.append(int(m[1]))
+    answer = numeric_gold(qa.get("exe_ans"))
+    if not answer:
+        return None
+    display = numeric_gold(qa.get("answer"))
+    if display and display["number"]["scale"] == "percent":
+        label = Decimal(display["number"]["value"])
+        executed = Decimal(answer["number"]["value"])
+        if min(abs(label - executed), abs(label - executed * 100)) > Decimal("0.05"):
+            return None
+        answer = display
+    elif re.search(r"\b(?:percent(?:age)?|basis points)\b|%", question, re.I):
+        return None  # The executable answer alone may use ratio units.
+    evidence = [csv_table([table[i]]).decode("utf-8").rstrip("\n") for i in sorted(indices)]
+    return question, dict(answer, evidence=evidence), csv_table(table)
+
+
+def finqa(quota):
+    n = quota.get("tables_math", 0)
+    if n <= 0:
+        return
+    rows = C.http_get(D.FINQA, timeout=180).json()
+    used = set()
+    taken = 0
+    for row in sorted(rows, key=lambda r: C.h("evid:finqa:" + r["id"])):
+        if taken >= n:
+            break
+        # FinQA IDs suffix the original report ID with the example index.
+        report = row["id"].rsplit("-", 1)[0]
+        if report in used or not stage_ok("finqa:" + report):
+            continue
+        parsed = finqa_row(row)
+        if not parsed:
+            continue
+        question, gold, data = parsed
+        if len(data) > MAX_FILE_BYTES or file_hash(data) in FILE_HASHES:
+            continue
+        chat, names = add_chat("finqa", report, [(f"financial_table_{C.h(report)[:8]}.csv", data)])
+        add_q("tables_math", "finqa", chat, [turn(question, **gold, files=names)], row["id"])
+        used.add(report)
+        taken += 1
+    C.log("finqa rows", len(rows), "taken", taken, "of", n)
 
 
 # ------------------------------------------------------------------ image sets (ChartQA, InfographicVQA, DocVQA, CORD)
@@ -952,59 +1226,142 @@ def tat_gold(q, blocks, name):
     return dict(g, grading="set" if len(items) > 1 else "text", items=items, answers=["; ".join(items)])
 
 
+def add_pair(source, key, files, questions, parts, description, label):
+    chat, names = add_chat(source, key, files)
+    question = (f"This chat has two {description}, {names[0]} and {names[1]}. "
+                f"For {names[0]}: {questions[0]} For {names[1]}: {questions[1]} "
+                f"Answer both, naming the {label} each answer comes from.")
+    add_q("multi_doc", source, chat, [turn(question, grading="multi", parts=parts,
+                                         answers=[f"{name}: {g['answers'][0]}" for name, g in zip(names, parts)],
+                                         evidence=[e for g in parts for e in g.get("evidence", [])], files=names,
+                                         notes=f"two questions, one per {label}; both answers are required")], key)
+
+
 def tatpairs(quota):
-    """Two-report chats (backup for multi-document questions): one question about each report,
-    asked together; the agent must keep the reports apart."""
+    """Two-report chats with one grounded question per report."""
     n = quota.get("multi_doc", 0)
     if n <= 0:
         return
     gold_raw = C.http_get(D.TAT + "tatdqa_dataset_test_gold.json", timeout=120).json()
-    zp = C.http_get(D.TAT + "tatdqa_docs_test.zip", os.path.join(OUT, "_tat.zip"))
+    excluded = TAT_USED.copy()
+    split = "test"
+    if STAGE != 1:
+        # Existing TAT-DQA questions and earlier pairs were drawn from the public test PDFs.
+        excluded.update(d["doc"]["uid"] for d in gold_raw)
+        split = "dev"
+        gold_raw = C.http_get(D.TAT + "tatdqa_dataset_dev.json", timeout=120).json()
     docs = [d for d in sorted(gold_raw, key=lambda x: C.h("evid:tatpair:" + x["doc"]["uid"]))
-            if d["doc"]["uid"] not in TAT_USED and held("tatdqa", "tat_" + C.h(d["doc"]["uid"])[:14])
+            if d["doc"]["uid"] not in excluded and held("tatdqa", "tat_" + C.h(d["doc"]["uid"])[:14])
             and stage_ok("tat_" + C.h(d["doc"]["uid"])[:14])]
     taken = 0
-    with zipfile.ZipFile(zp) as z:
-        names = z.namelist()
-        ready = []
-        for doc in docs:
-            if taken >= n:
-                break
-            uid = doc["doc"]["uid"]
-            pdfs = [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".pdf")]
-            qs = [q for q in sorted(doc["questions"], key=lambda q: C.h("tp:" + q["uid"])) if q.get("answer_type") in ("arithmetic", "span")]
-            if not pdfs or not qs:
-                continue
-            blocks = {}
-            for jn in [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".json")]:
-                try:
-                    D.ocr_blocks(json.loads(z.read(jn).decode("utf-8")), blocks)
-                except Exception:
-                    pass
-            ready.append((uid, z.read(pdfs[0]), qs[0], blocks))
-            if len(ready) == 2:
-                (ua, da, qa, ba), (ub, db, qb, bb) = ready
-                ready = []
-                na, nb = safe(f"annual_report_{ua[:8]}.pdf"), safe(f"annual_report_{ub[:8]}.pdf")
-                chat, fnames = add_chat("tatpairs", ua + ub, [(na, da), (nb, db)])
-                ga, gb = tat_gold(qa, ba, fnames[0]), tat_gold(qb, bb, fnames[1])
-                question = (f"This chat has two annual reports, {fnames[0]} and {fnames[1]}. "
-                            f"For {fnames[0]}: {qa['question']} For {fnames[1]}: {qb['question']} "
-                            "Answer both, naming the report each answer comes from.")
-                add_q("multi_doc", "tatpairs", chat, [turn(question, grading="multi", parts=[ga, gb],
-                                                           answers=[f"{fnames[0]}: {ga['answers'][0]}", f"{fnames[1]}: {gb['answers'][0]}"],
-                                                           evidence=ga["evidence"] + gb["evidence"], files=fnames,
-                                                           notes="two questions, one per report; both answers are required")], ua + ub)
-                taken += 1
-    os.remove(zp)
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        zp = C.http_get(D.TAT + f"tatdqa_docs_{split}.zip", os.path.join(tmp, "tat.zip"))
+        with zipfile.ZipFile(zp) as z:
+            names = z.namelist()
+            ready = []
+            for doc in docs:
+                if taken >= n:
+                    break
+                uid = doc["doc"]["uid"]
+                pdfs = [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".pdf")]
+                qs = [q for q in sorted(doc["questions"], key=lambda q: C.h("tp:" + q["uid"])) if q.get("answer_type") in ("arithmetic", "span")]
+                if not pdfs or not qs:
+                    continue
+                blocks = {}
+                for jn in [x for x in names if os.path.basename(x).startswith(uid) and x.lower().endswith(".json")]:
+                    try:
+                        D.ocr_blocks(json.loads(z.read(jn).decode("utf-8")), blocks)
+                    except (ValueError, OSError):
+                        pass
+                name = safe(f"annual_report_{uid[:8] if STAGE == 1 else C.h(uid)[:10]}.pdf")
+                candidates = [(q, tat_gold(q, blocks, name)) for q in qs]
+                if STAGE != 1:
+                    candidates = [(q, g) for q, g in candidates if q.get("question") and q.get("answer") not in (None, "", []) and g["evidence"]]
+                if not candidates:
+                    continue
+                data = z.read(pdfs[0])
+                digest = file_hash(data)
+                if STAGE != 1 and (len(data) > MAX_FILE_BYTES or digest in FILE_HASHES or any(digest == r[5] for r in ready)):
+                    continue
+                q, gold = candidates[0]
+                ready.append((uid, name, data, q["question"], gold, digest))
+                if len(ready) == 2:
+                    add_pair("tatpairs", "".join(r[0] for r in ready), [(r[1], r[2]) for r in ready],
+                             [r[3] for r in ready], [r[4] for r in ready], "annual reports", "report")
+                    ready = []
+                    taken += 1
     C.log("tatpairs taken", taken, "of", n)
 
 
+def dudepairs(quota):
+    n = quota.get("multi_doc", 0)
+    if n <= 0:
+        return
+    ann = dude_annotations()
+    # The existing DUDE builder uses validation only, including its earlier stage-2 suites.
+    excluded = {a["docId"] for a in ann if a.get("data_split") == "val"}
+    byd = collections.defaultdict(list)
+    for a in ann:
+        doc = a["docId"]
+        if a.get("data_split") != "train" or doc in excluded or (a.get("answer_type") or "").lower() != "extractive":
+            continue
+        key = "dude_" + C.h(doc)[:14]
+        if held("dude", key) and stage_ok(key) and a.get("question") and any(a.get("answers") or []) and dude_pages(a):
+            byd[doc].append(a)
+    pool = order(byd, "dudepairs")[:6 * n]
+    wanted = set(pool)
+
+    def accept(path):
+        parts = path.replace("\\", "/").split("/")
+        return (len(parts) >= 3 and parts[-2] == "train" and "PDF" in parts and parts[-1].endswith(".pdf")
+                and parts[-1][:-4] in wanted)
+
+    taken = 0
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        got, seen = {}, set(FILE_HASHES)
+        stream = D.stream_tar(D.DUDE_TAR, None, limit=len(wanted), accept=accept) if wanted else ()
+        for path, data in stream:
+            doc = path.replace("\\", "/").rsplit("/", 1)[-1][:-4]
+            wanted.remove(doc)
+            if len(data) > MAX_FILE_BYTES or b"%PDF" not in data[:1024]:
+                continue
+            digest = file_hash(data)
+            if digest in seen:
+                continue
+            name = f"document_{C.h(doc)[:10]}.pdf"
+            dst = os.path.join(tmp, name)
+            with open(dst, "wb") as f:
+                f.write(data)
+            npages = C.pdf_pages(dst)
+            if not 1 <= npages <= PAGE_CAP:
+                continue
+            for a in sorted(byd[doc], key=lambda a: C.h("evid:dp-q:" + a["questionId"])):
+                pages = dude_pages(a)
+                if max(pages) <= npages:
+                    answers = list(dict.fromkeys(str(v).strip() for v in a["answers"] if v and str(v).strip()))
+                    if not answers:
+                        continue
+                    gold = dict(grading="text", answers=answers, pages=[[name, p] for p in pages], files=[name])
+                    got[doc] = (name, dst, a["question"], gold)
+                    seen.add(digest)
+                    break
+            if len(got) >= 2 * n:
+                break
+        ready = [doc for doc in pool if doc in got]
+        for a, b in zip(ready[::2], ready[1::2]):
+            na, da, qa, ga = got[a]
+            nb, db, qb, gb = got[b]
+            add_pair("dudepairs", a + "|" + b, [(na, da), (nb, db)], [qa, qb], [ga, gb], "documents", "document")
+            taken += 1
+    SHORTFALL[("dudepairs", "multi_doc")] = n - taken
+    C.log("dudepairs candidate docs", len(byd), "taken", taken, "of", n)
+
+
 SOURCES = dict(traps=traps, chartqa=chartqa, cord=cord, docvqa=docvqa, tatdqa=tatdqa, cuad=cuad, qasper=qasper, ocb=ocb,
-               infovqa=infovqa, longdoc=longdoc, vidore=vidore, tatpairs=tatpairs, dude=dude)
-LICENCES["tatpairs"] = ("TAT-DQA (test, held-out documents, two reports per chat)", "CC BY 4.0", "HF next-tat/TAT-DQA")
+               infovqa=infovqa, longdoc=longdoc, vidore=vidore, dudepairs=dudepairs, tatpairs=tatpairs, dude=dude,
+               tablebench=tablebench, wikitable=wikitable, finqa=finqa, mmlongbench=mmlongbench)
 BACKUP = {("ocb", "slides_visual"): "infovqa", ("vidore", "multi_doc"): "tatpairs", ("vidore", "list_all"): "dude",
-          ("ocb", "spreadsheets"): None}
+          ("ocb", "spreadsheets"): None, ("tablebench", "spreadsheets"): "wikitable", ("dudepairs", "multi_doc"): "tatpairs"}
 
 
 def main():
@@ -1021,7 +1378,7 @@ def main():
     want = {}
     for t in types:
         total = STAGE1[t] if STAGE == 1 else (max(1, round(args.n / 3)) if t == "followup" else args.n)
-        mix = MIX[t]
+        mix = (STAGE1_MIX if STAGE == 1 else MIX)[t]
         s = sum(mix.values())
         parts = {src: int(total * v / s) for src, v in mix.items()}
         for src in sorted(mix, key=lambda x: -mix[x]):
@@ -1043,8 +1400,8 @@ def main():
             except Exception as e:  # one unavailable source must not stop the others
                 failed.append(src)
                 for qtype, k in quota.items():
-                    SHORTFALL[(src, qtype)] = k
-                C.log("SOURCE FAILED", src, type(e).__name__, str(e)[:200])
+                    SHORTFALL[(src, qtype)] = max(0, k - STATS[f"{qtype}:{src}"])
+                C.log("SOURCE FAILED", src, type(e).__name__)
     for d in ("_hf",):
         shutil.rmtree(os.path.join(OUT, d), ignore_errors=True)
     # Smoke slice: two questions per type (one follow-up chat), chosen by hash.

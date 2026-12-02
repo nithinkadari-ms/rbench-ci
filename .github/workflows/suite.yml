@@ -1,0 +1,46 @@
+name: suite
+
+# Publishes a frozen, verified question suite as an `evid-data` artifact, so an evidence run can use
+# it with `data_run` (the run job decrypts evid-data.tgz.enc exactly as for a built set). The suite
+# is uploaded beforehand, encrypted with the artifact key, as an asset of a DRAFT release (visible to
+# repository members only); delete the draft when the suite is retired.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Draft release tag holding evid-data.tgz.enc"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download the encrypted suite
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/suite"
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p evid-data.tgz.enc -D "$RUNNER_TEMP/suite"
+          ls -la "$RUNNER_TEMP/suite"
+      - name: Check it decrypts
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/suite/evid-data.tgz.enc" | tar tzf - > "$RUNNER_TEMP/list.txt"
+          grep -c . "$RUNNER_TEMP/list.txt"
+          grep -qx "./questions.jsonl" "$RUNNER_TEMP/list.txt" && grep -qx "./chats.jsonl" "$RUNNER_TEMP/list.txt"
+          echo "suite decrypts; files listed: $(wc -l < "$RUNNER_TEMP/list.txt")"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evid-data
+          path: ${{ runner.temp }}/suite/evid-data.tgz.enc
+          retention-days: 30

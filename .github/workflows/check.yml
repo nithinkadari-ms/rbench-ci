@@ -57,7 +57,7 @@ jobs:
         if: success() || failure()
         with:
           shared-key: check
-          cache-on-failure: true
+          cache-on-failure: false  # a failed run can save a half-unpacked libduckdb-sys build dir ("Directory not empty" on the next run)
 
       - name: Compile everything (clippy, all targets, no tests run)
         if: success() || failure()

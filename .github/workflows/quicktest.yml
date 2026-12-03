@@ -1,0 +1,121 @@
+name: quicktest
+
+# Fast targeted check for a fix branch: format, clippy on every target, then only the tests
+# named in `tests` (one `cargo test` argument list per line, e.g.
+# "-p contextual-tools --test tools first_section"). Models and Postgres are set up as in the
+# full build, so model-gated and database tests run instead of skipping. Not a replacement for
+# build.yml: the full build still runs every test before anything merges.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository"
+        required: true
+        type: string
+      tests:
+        description: "cargo test argument lists, one per line (empty: compile and lint only)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: quicktest-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env:
+          POSTGRES_USER: contextual
+          POSTGRES_PASSWORD: contextual
+          POSTGRES_DB: contextual_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contextual -d contextual_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          shared-key: quicktest
+          cache-on-failure: false
+
+      - name: Drop half-built build-script outputs
+        if: success() || failure()
+        run: |
+          for dir in target/*/build/*/; do
+            if [ -d "$dir/out" ] && [ ! -f "$dir/output" ]; then
+              unit=$(basename "$dir"); profile=$(dirname "$(dirname "$dir")")
+              echo "removing $dir (incomplete)"; rm -rf "$dir" "$profile/.fingerprint/$unit"
+            fi
+          done
+          for dir in target/duckdb-sources/*/; do
+            if [ -d "$dir" ] && [ ! -f "$dir/.complete" ]; then echo "removing incomplete $dir"; rm -rf "$dir"; fi
+          done
+
+      - uses: actions/cache@v4
+        if: success() || failure()
+        with:
+          path: .models
+          key: models-${{ hashFiles('models/manifest.json') }}
+
+      - name: Models
+        if: success() || failure()
+        run: python3 scripts/fetch_models.py
+
+      - name: Clippy (all targets)
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings
+
+      - name: Targeted tests
+        if: success() || failure()
+        env:
+          TESTS: ${{ inputs.tests }}
+          CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
+          CONTEXTUAL_REQUIRE_POSTGRES: "1"
+          CONTEXTUAL_REQUIRE_CORPUS: "1"
+          CONTEXTUAL_REQUIRE_MODELS: "1"
+        run: |
+          status=0
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [ -z "${line// }" ] && continue
+            read -ra args <<< "$line"
+            echo "::group::cargo test ${args[*]}"
+            cargo test --all-features "${args[@]}" || status=1
+            echo "::endgroup::"
+          done <<< "$TESTS"
+          exit $status

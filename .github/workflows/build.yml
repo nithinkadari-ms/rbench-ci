@@ -91,6 +91,20 @@ jobs:
           df -h /
           rustc --version
 
+      - &toolchain-key
+        name: Toolchains for the cache key
+        run: |
+          # rust-cache keys on every installed toolchain, and the runner image's own stable
+          # toolchain differs between machines (a shard on another image misses the cache), so
+          # only the pinned toolchain is kept; the build uses it through rust-toolchain.toml
+          # either way.
+          pinned=$(rustup show active-toolchain | awk '{print $1}')
+          rustup default "$pinned"
+          for t in $(rustup toolchain list --quiet | awk '{print $1}'); do
+            if [ "$t" != "$pinned" ]; then rustup toolchain uninstall "$t"; fi
+          done
+          rustup toolchain list
+
       - name: Format
         run: |
           if ! cargo fmt --all -- --check > /dev/null 2>&1; then
@@ -258,6 +272,7 @@ jobs:
       - *checkout
       - *cpu
       - *toolchain
+      - *toolchain-key
 
       - uses: Swatinem/rust-cache@v2
         if: success() || failure()
@@ -573,6 +588,7 @@ jobs:
       - *checkout
       - *cpu
       - *toolchain
+      - *toolchain-key
 
       - uses: Swatinem/rust-cache@v2
         if: success() || failure()
@@ -735,6 +751,7 @@ jobs:
       - *checkout
       - *cpu
       - *toolchain
+      - *toolchain-key
 
       - uses: Swatinem/rust-cache@v2
         if: success() || failure()

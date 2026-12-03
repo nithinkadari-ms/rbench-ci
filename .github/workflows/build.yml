@@ -223,12 +223,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Integration tests named here run in their own shard; every other test target (lib and
-        # bin unit tests, the remaining integration tests, doc tests) runs in `rest`, so a new
-        # target always runs. `all-targets` builds the whole `cargo test --workspace
-        # --all-features` test set (the coverage check's reference) and runs the e2e example.
-        # A name moved between shards must be changed in PINNED below too (the coverage check
-        # fails on a target run twice or not at all).
+        # Integration tests named here run in their own shard. `rest` runs the full
+        # `cargo test --workspace --all-features --no-fail-fast` (every lib, bin and integration
+        # test, the doc tests, the example build) with the tests of those named integration
+        # tests skipped by exact name, so a new target always runs; it also lists the full test
+        # build for the coverage check and runs the e2e example. Every shard selects with
+        # --workspace and --all-features, so each test binary is the very binary the single full
+        # run builds. A name moved between shards must be changed in PINNED below too (the
+        # coverage check fails on a test binary run twice or not completely).
         include:
           - shard: large-csv
             tests: large_csv
@@ -237,8 +239,6 @@ jobs:
           - shard: worker
             tests: tables trust forms formulas charts pool tools
           - shard: rest
-            tests: ""
-          - shard: all-targets
             tests: ""
     services:
       postgres: &postgres
@@ -264,8 +264,8 @@ jobs:
         with:
           shared-key: build-test
           cache-on-failure: true
-          # all-targets builds every test target, so its cache serves every shard.
-          save-if: ${{ matrix.shard == 'all-targets' }}
+          # rest builds every test target, so its cache serves every shard.
+          save-if: ${{ matrix.shard == 'rest' }}
 
       - *drop
       - *models-cache
@@ -346,15 +346,16 @@ jobs:
           status=0
           out="$RUNNER_TEMP/shard-$SHARD"
           mkdir -p "$out"
-          # `cargo test --workspace --all-features --no-fail-fast` limited to this shard's
-          # targets; its output is kept for the coverage check.
+          # `cargo test --workspace --all-features --no-fail-fast` for this shard; its output is
+          # kept for the coverage check.
           shard_test() {
             cargo test --workspace "$@" 2>&1 | tee -a "$out/test.log" || status=1
           }
           case "$SHARD" in
-            all-targets)
-              # The full test build (every test target and the examples it builds), listed
-              # without running; the shards run them.
+            rest)
+              set -f
+              # The full test build (every test target and the examples it builds), listed for
+              # the coverage check before anything runs.
               cargo test --workspace --all-features --no-fail-fast --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/all-targets.json" || status=1
               cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" || status=1
               python3 -I - "$RUNNER_TEMP/all-targets.json" "$RUNNER_TEMP/metadata.json" "$out" <<'PY' || status=1
@@ -378,30 +379,13 @@ jobs:
           (out / "expected-doc.txt").write_text("".join(d + "\n" for d in docs))
           print(f"{len(rows)} test executables, {len(docs)} doc-test crates")
           PY
+              # The tests of the integration tests pinned to other shards, skipped here by exact
+              # name (the coverage check fails if any other test binary loses a test this way).
+              cargo test --workspace --all-features --no-fail-fast $(for t in $PINNED; do printf -- '--test %s ' "$t"; done) -- --list > "$RUNNER_TEMP/pinned.txt" || status=1
+              skips=$(sed -n 's/^\(.*\): test$/--skip \1/p' "$RUNNER_TEMP/pinned.txt" | sort -u | tr '\n' ' ')
+              echo "skipping $(echo "$skips" | wc -w | awk '{print $1/2}') tests of the pinned integration tests"
+              shard_test --all-features --no-fail-fast -- --exact $skips
               cargo test -p contextual-worker --example e2e || status=1
-              ;;
-            rest)
-              # Lib and bin unit tests of every package whose library is tested by default (a
-              # library with `test = false` is left out, as the full run leaves it out), every
-              # integration test not pinned to another shard, then the doc tests.
-              cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" || status=1
-              args=$(python3 -I - "$RUNNER_TEMP/metadata.json" "$PINNED" <<'PY'
-          import json, sys
-          meta, pinned = json.load(open(sys.argv[1])), set(sys.argv[2].split())
-          libs = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
-          exclude, tests = set(), set()
-          for p in meta["packages"]:
-              for t in p["targets"]:
-                  if set(t["kind"]) & libs and not t.get("test", True):
-                      exclude.add(p["name"])
-                  if "test" in t["kind"] and t.get("test", True) and t["name"] not in pinned:
-                      tests.add(t["name"])
-          print(" ".join([f"--exclude {n}" for n in sorted(exclude)] + [f"--test {n}" for n in sorted(tests)]))
-          PY
-              ) || status=1
-              echo "rest: $args"
-              shard_test --all-features --no-fail-fast $args --lib --bins
-              shard_test --all-features --no-fail-fast --doc
               ;;
             *)
               shard_test --all-features --no-fail-fast $(for t in $TESTS; do printf -- '--test %s ' "$t"; done)
@@ -418,24 +402,27 @@ jobs:
           out="$RUNNER_TEMP/shard-$SHARD"
           mkdir -p "$out"
           if [ -f "$out/test.log" ]; then
-            # Each test executable and doc-test crate run, with its result line.
+            # Each test executable and doc-test crate run, with its result line (binaries run
+            # one after another, so results come in the order of the Running lines).
             python3 -I - "$out/test.log" > "$out/ran.tsv" <<'PY'
-          import os, re, sys
+          import collections, os, re, sys
           ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-          rows = []
+          rows, pending = [], collections.deque()
           for raw in open(sys.argv[1], errors="replace"):
               line = ansi.sub("", raw).rstrip("\r\n")
               m = re.match(r"^\s+Running (.+) \((.+)\)$", line)
               if m:
                   rows.append(["exec", os.path.basename(m.group(2)), m.group(1), "-", "-", "-", "-", "-"])
+                  pending.append(rows[-1])
                   continue
               m = re.match(r"^\s+Doc-tests (\S+)$", line)
               if m:
                   rows.append(["doc", m.group(1), "doc-tests", "-", "-", "-", "-", "-"])
+                  pending.append(rows[-1])
                   continue
               m = re.match(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out", line)
-              if m and rows and rows[-1][3] == "-":
-                  rows[-1][3:8] = list(m.groups())
+              if m and pending:
+                  pending.popleft()[3:8] = list(m.groups())
           for r in rows:
               print("\t".join(r))
           PY
@@ -889,12 +876,12 @@ jobs:
           pattern: shard-*
           path: ${{ runner.temp }}/shards
 
-      - name: Every test target ran exactly once
+      - name: Every test ran exactly once
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
-          SHARDS: large-csv edge-render worker rest all-targets
+          SHARDS: large-csv edge-render worker rest
         run: |
-          set -e
+          set -eo pipefail
           if [ -z "$ARTIFACT_KEY" ]; then
             echo "::error::the ARTIFACT_KEY secret is needed to read the shard manifests"
             exit 1
@@ -908,12 +895,15 @@ jobs:
             fi
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf -
           done
+          # Every test binary of the full test build and every doc-test crate must have exactly
+          # one complete run (nothing filtered out) and no other run that executed a test; no
+          # shard may run a binary outside the full test build.
           python3 -I - $SHARDS <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import collections, pathlib, sys
           shards = sys.argv[1:]
-          ref = pathlib.Path("shard-all-targets")
+          ref = pathlib.Path("shard-rest")
           if not (ref / "expected.tsv").exists():
-              print("**coverage: the all-targets shard did not list the full test build**")
+              print("**coverage: the rest shard did not list the full test build**")
               sys.exit(1)
           expected = {}
           for line in (ref / "expected.tsv").read_text().splitlines():
@@ -927,26 +917,43 @@ jobs:
                   continue
               for line in f.read_text().splitlines():
                   kind, ident, src, result, passed, failed, ignored, filtered = line.split("\t")
-                  ran[(kind, ident)].append((s, src, result, passed, failed, ignored, filtered))
+                  ran[(kind, ident)].append((s, result, passed, failed, ignored, filtered))
+
+
+          def executed(r):
+              # A run without a result line counts as one that executed tests.
+              return not r[2].isdigit() or int(r[2]) + int(r[3]) + int(r[4]) > 0
+
+
+          def complete(r):
+              return r[5] == "0"
+
+
+          def label(k):
+              return expected.get(k[1], k[1]) if k[0] == "exec" else f"{k[1]} doc-tests"
+
+
           want = {("exec", e) for e in expected} | {("doc", d) for d in expected_doc}
-          missing = sorted(want - set(ran))
+          incomplete = sorted(k for k in want if not any(complete(r) for r in ran.get(k, [])))
           extra = sorted(set(ran) - want)
-          twice = sorted(k for k, v in ran.items() if len(v) > 1)
+          twice = sorted(k for k, v in ran.items() if sum(executed(r) for r in v) > 1)
           print("### Test coverage\n")
-          print("| target | shard | result | passed | failed | ignored | filtered |")
+          print("| test binary | shard | result | passed | failed | ignored | other runs (all filtered out) |")
           print("|---|---|---|---|---|---|---|")
           total = 0
-          for key in sorted(want | set(ran), key=lambda k: (k[0], expected.get(k[1], k[1]))):
-              label = expected.get(key[1], key[1]) if key[0] == "exec" else f"{key[1]} doc-tests"
-              for s, src, result, passed, failed, ignored, filtered in ran.get(key, [("-", "", "NOT RUN", "-", "-", "-", "-")]):
-                  print(f"| {label} | {s} | {result} | {passed} | {failed} | {ignored} | {filtered} |")
-                  total += int(passed) if passed.isdigit() else 0
-          print(f"\n{len(expected)} test executables and {len(expected_doc)} doc-test crates in the full test build; {total} tests passed in the shards")
+          for key in sorted(want | set(ran), key=lambda k: (k[0], label(k))):
+              runs = ran.get(key, [])
+              main = [r for r in runs if complete(r)][:1] or [r for r in runs if executed(r)][:1] or [("-", "NOT RUN", "-", "-", "-", "-")]
+              s, result, passed, failed, ignored, filtered = main[0]
+              others = ", ".join(r[0] for r in runs if r is not main[0])
+              print(f"| {label(key)} | {s} | {result} | {passed} | {failed} | {ignored} | {others} |")
+              total += int(passed) if passed.isdigit() else 0
+          print(f"\n{len(expected)} test binaries and {len(expected_doc)} doc-test crates in the full test build; {total} tests passed")
           bad = False
-          for what, keys in (("not run by any shard", missing), ("run but not in the full test build", extra), ("run more than once", twice)):
+          for what, keys in (("without a complete run", incomplete), ("run but not in the full test build", extra), ("with tests run in more than one shard", twice)):
               if keys:
                   bad = True
-                  print(f"\n**coverage: {what}:** " + ", ".join(f"{k[0]} {expected.get(k[1], k[1])}" for k in keys))
+                  print(f"\n**coverage: {what}:** " + ", ".join(label(k) for k in keys))
           sys.exit(1 if bad else 0)
           PY
 

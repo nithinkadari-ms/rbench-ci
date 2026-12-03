@@ -1,5 +1,13 @@
 name: build
 
+# The full build, split over parallel jobs: lint (format, clippy, dependency policy, lockfile),
+# test shards (every test target of `cargo test --workspace --all-features` exactly once, plus
+# the e2e example), renderers (build, offline check, licences, notices), python (bindings and the
+# agent evaluation) and corpus (parse corpus evaluation and the optional office scan and Cohere
+# evaluation). `coverage` proves the shards ran exactly the test targets the full test build has,
+# `eval-out` joins the evaluation outputs into one encrypted artifact, and `gate` fails unless
+# every job succeeded.
+
 on:
   workflow_dispatch:
     inputs:
@@ -50,26 +58,13 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  ci:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
-    # The manual real-provider evaluations need room beyond the usual two hours.
     timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval || inputs.office_scan) && 240 || 120 }}
-    services:
-      postgres:
-        image: pgvector/pgvector:0.8.0-pg17
-        env:
-          POSTGRES_USER: contextual
-          POSTGRES_PASSWORD: contextual
-          POSTGRES_DB: contextual_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U contextual -d contextual_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           repository: nithinkadari55/Contextual
           ref: ${{ inputs.ref }}
@@ -82,13 +77,15 @@ jobs:
           echo "::error::agent_cohere only changes the real-model agent evaluation; set agent_eval too"
           exit 1
 
-      - name: Runner CPU
+      - &cpu
+        name: Runner CPU
         run: |
           model=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')
           isa=$(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -xE 'avx2|avx512f|avx512_vnni|avx_vnni|amx_int8' | sort -u | tr '\n' ' ')
           echo "runner CPU: $model ($(nproc) threads; $isa)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Toolchain
+      - &toolchain
+        name: Toolchain
         run: |
           rustup toolchain install
           df -h /
@@ -124,9 +121,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: success() || failure()
         with:
+          shared-key: build-lint
           cache-on-failure: true
 
-      - name: Drop half-built build-script outputs
+      - &drop
+        name: Drop half-built build-script outputs
         if: success() || failure()
         run: |
           # A cache saved by a cancelled run can hold half-written build-script output:
@@ -169,19 +168,108 @@ jobs:
             echo "LOCK_CHANGED=1" >> "$GITHUB_ENV"
           fi
 
-      - uses: actions/cache@v4
+      - &models-cache
+        uses: actions/cache@v4
         if: success() || failure()
         with:
           path: .models
           key: models-${{ hashFiles('models/manifest.json') }}
 
-      - name: Models
+      - &models
+        name: Models
         if: success() || failure()
         run: python3 scripts/fetch_models.py
 
       - name: Clippy
         if: success() || failure()
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - &cargo-deny
+        uses: taiki-e/install-action@v2
+        if: success() || failure()
+        with:
+          tool: cargo-deny@0.22.1
+
+      - name: Dependency policy
+        if: success() || failure()
+        run: |
+          cargo tree -i webpki-roots -e normal || true
+          cargo deny check licenses bans sources advisories
+
+      - name: Encrypt artifact cargo-lock
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "Cargo.lock" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "Cargo.lock" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/cargo-lock.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: cargo-lock
+          path: ${{ runner.temp }}/cargo-lock.tgz.enc
+          retention-days: 1
+
+      - name: Lockfile gate
+        if: success() || failure()
+        run: test -z "${LOCK_CHANGED:-}"
+
+  test:
+    name: test (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval || inputs.office_scan) && 240 || 120 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Integration tests named here run in their own shard; every other test target (lib and
+        # bin unit tests, the remaining integration tests, doc tests) runs in `rest`, so a new
+        # target always runs. `all-targets` builds the whole `cargo test --workspace
+        # --all-features` test set (the coverage check's reference) and runs the e2e example.
+        # A name moved between shards must be changed in PINNED below too (the coverage check
+        # fails on a target run twice or not at all).
+        include:
+          - shard: large-csv
+            tests: large_csv
+          - shard: edge-render
+            tests: edge_files render
+          - shard: worker
+            tests: tables trust forms formulas charts pool tools
+          - shard: rest
+            tests: ""
+          - shard: all-targets
+            tests: ""
+    services:
+      postgres: &postgres
+        image: pgvector/pgvector:0.8.0-pg17
+        env:
+          POSTGRES_USER: contextual
+          POSTGRES_PASSWORD: contextual
+          POSTGRES_DB: contextual_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contextual -d contextual_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - *checkout
+      - *cpu
+      - *toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          shared-key: build-test
+          cache-on-failure: true
+          # all-targets builds every test target, so its cache serves every shard.
+          save-if: ${{ matrix.shard == 'all-targets' }}
+
+      - *drop
+      - *models-cache
+      - *models
 
       - name: Postgres with TLS
         if: success() || failure()
@@ -249,25 +337,143 @@ jobs:
           # instead of passing as skipped.
           CONTEXTUAL_REQUIRE_CORPUS: "1"
           CONTEXTUAL_REQUIRE_MODELS: "1"
+          SHARD: ${{ matrix.shard }}
+          TESTS: ${{ matrix.tests }}
+          # Every integration test named in the matrix above.
+          PINNED: large_csv edge_files render tables trust forms formulas charts pool tools
         run: |
+          set -o pipefail
           status=0
-          cargo test --workspace --all-features --no-fail-fast || status=1
-          cargo test -p contextual-worker --example e2e || status=1
+          out="$RUNNER_TEMP/shard-$SHARD"
+          mkdir -p "$out"
+          # `cargo test --workspace --all-features --no-fail-fast` limited to this shard's
+          # targets; its output is kept for the coverage check.
+          shard_test() {
+            cargo test --workspace "$@" 2>&1 | tee -a "$out/test.log" || status=1
+          }
+          case "$SHARD" in
+            all-targets)
+              # The full test build (every test target and the examples it builds), listed
+              # without running; the shards run them.
+              cargo test --workspace --all-features --no-fail-fast --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/all-targets.json" || status=1
+              cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" || status=1
+              python3 -I - "$RUNNER_TEMP/all-targets.json" "$RUNNER_TEMP/metadata.json" "$out" <<'PY' || status=1
+          import json, os, pathlib, sys
+          built, meta, out = sys.argv[1], json.load(open(sys.argv[2])), pathlib.Path(sys.argv[3])
+          rows = set()
+          for line in open(built):
+              if not line.startswith("{"):
+                  continue
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
+                  pkg = pathlib.Path(m["manifest_path"]).parent.name
+                  rows.add((os.path.basename(m["executable"]), pkg, "/".join(m["target"]["kind"]), m["target"]["name"]))
+          (out / "expected.tsv").write_text("".join("\t".join(r) + "\n" for r in sorted(rows)))
+          docs = sorted(
+              t["name"].replace("-", "_")
+              for p in meta["packages"]
+              for t in p["targets"]
+              if t.get("doctest") and set(t["kind"]) & {"lib", "rlib", "proc-macro"}
+          )
+          (out / "expected-doc.txt").write_text("".join(d + "\n" for d in docs))
+          print(f"{len(rows)} test executables, {len(docs)} doc-test crates")
+          PY
+              cargo test -p contextual-worker --example e2e || status=1
+              ;;
+            rest)
+              # Lib and bin unit tests of every package whose library is tested by default (a
+              # library with `test = false` is left out, as the full run leaves it out), every
+              # integration test not pinned to another shard, then the doc tests.
+              cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json" || status=1
+              args=$(python3 -I - "$RUNNER_TEMP/metadata.json" "$PINNED" <<'PY'
+          import json, sys
+          meta, pinned = json.load(open(sys.argv[1])), set(sys.argv[2].split())
+          libs = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+          exclude, tests = set(), set()
+          for p in meta["packages"]:
+              for t in p["targets"]:
+                  if set(t["kind"]) & libs and not t.get("test", True):
+                      exclude.add(p["name"])
+                  if "test" in t["kind"] and t.get("test", True) and t["name"] not in pinned:
+                      tests.add(t["name"])
+          print(" ".join([f"--exclude {n}" for n in sorted(exclude)] + [f"--test {n}" for n in sorted(tests)]))
+          PY
+              ) || status=1
+              echo "rest: $args"
+              shard_test --all-features --no-fail-fast $args --lib --bins
+              shard_test --all-features --no-fail-fast --doc
+              ;;
+            *)
+              shard_test --all-features --no-fail-fast $(for t in $TESTS; do printf -- '--test %s ' "$t"; done)
+              ;;
+          esac
           exit $status
 
-      - uses: taiki-e/install-action@v2
-        if: success() || failure()
-        with:
-          tool: cargo-deny@0.22.1
+      - name: Shard manifest
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          out="$RUNNER_TEMP/shard-$SHARD"
+          mkdir -p "$out"
+          if [ -f "$out/test.log" ]; then
+            # Each test executable and doc-test crate run, with its result line.
+            python3 -I - "$out/test.log" > "$out/ran.tsv" <<'PY'
+          import os, re, sys
+          ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          rows = []
+          for raw in open(sys.argv[1], errors="replace"):
+              line = ansi.sub("", raw).rstrip("\r\n")
+              m = re.match(r"^\s+Running (.+) \((.+)\)$", line)
+              if m:
+                  rows.append(["exec", os.path.basename(m.group(2)), m.group(1), "-", "-", "-", "-", "-"])
+                  continue
+              m = re.match(r"^\s+Doc-tests (\S+)$", line)
+              if m:
+                  rows.append(["doc", m.group(1), "doc-tests", "-", "-", "-", "-", "-"])
+                  continue
+              m = re.match(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out", line)
+              if m and rows and rows[-1][3] == "-":
+                  rows[-1][3:8] = list(m.groups())
+          for r in rows:
+              print("\t".join(r))
+          PY
+          fi
+          ls -l "$out"
+          if [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - -C "$RUNNER_TEMP" "shard-$SHARD" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/shard-$SHARD.tgz.enc"
+          fi
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+  renderers:
+    name: renderers
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval || inputs.office_scan) && 240 || 120 }}
+    steps:
+      - *checkout
+      - *cpu
+      - *toolchain
+      - *drop
+      - *cargo-deny
+
+      - &renderers-restore
+        uses: actions/cache/restore@v4
         id: renderers-cache
         if: success() || failure()
         with:
           path: ${{ runner.temp }}/renderers
           key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
 
-      - name: Build renderers
+      - &renderers-build
+        name: Build renderers
         id: renderers
         if: success() || failure()
         run: |
@@ -305,7 +511,8 @@ jobs:
           done
           echo "built=1" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache/save@v4
+      - &renderers-save
+        uses: actions/cache/save@v4
         if: (success() || failure()) && steps.renderers.outputs.built == '1' && steps.renderers-cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/renderers
@@ -369,6 +576,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  python:
+    name: python and agent evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval || inputs.office_scan) && 240 || 120 }}
+    services:
+      postgres: *postgres
+    steps:
+      - *checkout
+      - *cpu
+      - *toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          shared-key: build-python
+          cache-on-failure: true
+
+      - *drop
+      - *models-cache
+      - *models
+      - *renderers-restore
+      - *renderers-build
+      - *renderers-save
+
       - name: Python bindings
         if: success() || failure()
         env:
@@ -384,7 +615,8 @@ jobs:
           maturin develop --quiet -m crates/contextual-py/Cargo.toml
           python crates/contextual-py/tests/smoke.py
 
-      - name: Corpus
+      - &corpus
+        name: Corpus
         if: success() || failure()
         run: |
           git clone --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
@@ -488,6 +720,49 @@ jobs:
         run: |
           if [ -f eval-out/agent-llm/agent-report.md ]; then cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
+      # This job's part of eval-out; the eval-out job joins the parts into the eval-out artifact.
+      - name: Encrypt artifact eval-out-agent
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "eval-out" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "eval-out" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/eval-out-agent.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-out-agent
+          path: ${{ runner.temp }}/eval-out-agent.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+  corpus:
+    name: corpus evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (inputs.cohere_eval || inputs.agent_eval || inputs.office_scan) && 240 || 120 }}
+    services:
+      postgres: *postgres
+    steps:
+      - *checkout
+      - *cpu
+      - *toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          shared-key: build-corpus
+          cache-on-failure: true
+
+      - *drop
+      - *models-cache
+      - *models
+      - *renderers-restore
+      - *renderers-build
+      - *renderers-save
+      - *corpus
+
       - name: Parse corpus evaluation
         if: success() || failure()
         env:
@@ -584,6 +859,124 @@ jobs:
           if [ -f eval-out/cohere/retrieval-report.md ]; then cat eval-out/cohere/retrieval-report.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f eval-out/cohere/parse-report.md ]; then cat eval-out/cohere/parse-report.md >> "$GITHUB_STEP_SUMMARY"; fi
 
+      # This job's part of eval-out; the eval-out job joins the parts into the eval-out artifact.
+      - name: Encrypt artifact eval-out-corpus
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -e "eval-out" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - "eval-out" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/eval-out-corpus.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-out-corpus
+          path: ${{ runner.temp }}/eval-out-corpus.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+  coverage:
+    name: test coverage
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: ${{ runner.temp }}/shards
+
+      - name: Every test target ran exactly once
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          SHARDS: large-csv edge-render worker rest all-targets
+        run: |
+          set -e
+          if [ -z "$ARTIFACT_KEY" ]; then
+            echo "::error::the ARTIFACT_KEY secret is needed to read the shard manifests"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/shards"
+          for s in $SHARDS; do
+            f="shard-$s/shard-$s.tgz.enc"
+            if [ ! -f "$f" ]; then
+              echo "::error::no manifest from shard $s"
+              exit 1
+            fi
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf -
+          done
+          python3 -I - $SHARDS <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, pathlib, sys
+          shards = sys.argv[1:]
+          ref = pathlib.Path("shard-all-targets")
+          if not (ref / "expected.tsv").exists():
+              print("**coverage: the all-targets shard did not list the full test build**")
+              sys.exit(1)
+          expected = {}
+          for line in (ref / "expected.tsv").read_text().splitlines():
+              exe, pkg, kind, name = line.split("\t")
+              expected[exe] = f"{pkg} {kind} {name}"
+          expected_doc = set((ref / "expected-doc.txt").read_text().split())
+          ran = collections.defaultdict(list)
+          for s in shards:
+              f = pathlib.Path(f"shard-{s}") / "ran.tsv"
+              if not f.exists():
+                  continue
+              for line in f.read_text().splitlines():
+                  kind, ident, src, result, passed, failed, ignored, filtered = line.split("\t")
+                  ran[(kind, ident)].append((s, src, result, passed, failed, ignored, filtered))
+          want = {("exec", e) for e in expected} | {("doc", d) for d in expected_doc}
+          missing = sorted(want - set(ran))
+          extra = sorted(set(ran) - want)
+          twice = sorted(k for k, v in ran.items() if len(v) > 1)
+          print("### Test coverage\n")
+          print("| target | shard | result | passed | failed | ignored | filtered |")
+          print("|---|---|---|---|---|---|---|")
+          total = 0
+          for key in sorted(want | set(ran), key=lambda k: (k[0], expected.get(k[1], k[1]))):
+              label = expected.get(key[1], key[1]) if key[0] == "exec" else f"{key[1]} doc-tests"
+              for s, src, result, passed, failed, ignored, filtered in ran.get(key, [("-", "", "NOT RUN", "-", "-", "-", "-")]):
+                  print(f"| {label} | {s} | {result} | {passed} | {failed} | {ignored} | {filtered} |")
+                  total += int(passed) if passed.isdigit() else 0
+          print(f"\n{len(expected)} test executables and {len(expected_doc)} doc-test crates in the full test build; {total} tests passed in the shards")
+          bad = False
+          for what, keys in (("not run by any shard", missing), ("run but not in the full test build", extra), ("run more than once", twice)):
+              if keys:
+                  bad = True
+                  print(f"\n**coverage: {what}:** " + ", ".join(f"{k[0]} {expected.get(k[1], k[1])}" for k in keys))
+          sys.exit(1 if bad else 0)
+          PY
+
+  eval-out:
+    name: eval-out
+    needs: [python, corpus]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: eval-out-*
+          path: ${{ runner.temp }}/eval-parts
+
+      - name: Join eval-out
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          if [ -n "$ARTIFACT_KEY" ]; then
+            for f in "$RUNNER_TEMP"/eval-parts/*/*.tgz.enc; do
+              if [ -f "$f" ]; then
+                openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf -
+              fi
+            done
+          fi
+          if [ -e eval-out ]; then find eval-out -maxdepth 1 | sort; fi
+
       - name: Encrypt artifact eval-out
         if: always()
         env:
@@ -601,28 +994,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Dependency policy
-        if: success() || failure()
-        run: |
-          cargo tree -i webpki-roots -e normal || true
-          cargo deny check licenses bans sources advisories
-
-      - name: Encrypt artifact cargo-lock
-        if: success() || failure()
+  gate:
+    name: build
+    needs: [lint, test, renderers, python, corpus, coverage, eval-out]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
         env:
-          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          if [ -e "Cargo.lock" ] && [ -n "$ARTIFACT_KEY" ]; then
-            tar czf - "Cargo.lock" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/cargo-lock.tgz.enc"
-          fi
-
-      - uses: actions/upload-artifact@v4
-        if: success() || failure()
-        with:
-          name: cargo-lock
-          path: ${{ runner.temp }}/cargo-lock.tgz.enc
-          retention-days: 1
-
-      - name: Lockfile gate
-        if: success() || failure()
-        run: test -z "${LOCK_CHANGED:-}"
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(echo "$NEEDS" | jq '[.[] | select(.result != "success")] | length')" = 0

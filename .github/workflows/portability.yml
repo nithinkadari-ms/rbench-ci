@@ -582,7 +582,7 @@ jobs:
             -v "$MODELS:/models:ro" -v "$GITHUB_WORKSPACE/eval:/samples/repo/eval:ro"
             -v "$GITHUB_WORKSPACE/crates/contextual-worker/tests/fixtures:/samples/repo/crates/contextual-worker/tests/fixtures:ro"
             -v "$CORPUS/tests/data:/samples/docling:ro" -v ctxdata:/data -v "$OUT/container:/out"
-            -e CONTEXTUAL_TEST_POSTGRES_URL=postgres://contextual:contextual@pg:5432/contextual_test)
+            -e CONTEXTUAL_TEST_POSTGRES_URL=postgres://contextual:contextual@pg:5432/contextual_test?sslmode=disable)
           printf '%s\n' "${common[@]}" > "$RUNNER_TEMP/docker-args"
           status=0
           docker run --name ctx-tools "${common[@]}" "$IMAGE" python3 /app/portability/docker_tools.py \

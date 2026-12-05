@@ -76,10 +76,21 @@ jobs:
       - name: Drop half-built build-script outputs
         if: success() || failure()
         run: |
+          # Same cleanup as build.yml: drop half-written build-script outputs, and finished ones
+          # whose recorded link-search path no longer exists (ort-sys pointing at a download
+          # outside the cache), so cargo reruns those build scripts.
           for dir in target/*/build/*/; do
+            stale=""
             if [ -d "$dir/out" ] && [ ! -f "$dir/output" ]; then
+              stale="incomplete"
+            elif [ -f "$dir/output" ]; then
+              for path in $(sed -n 's/^cargo::\{0,1\}rustc-link-search=\([a-z]*=\)\{0,1\}//p' "$dir/output"); do
+                if [ ! -e "$path" ]; then stale="missing $path"; fi
+              done
+            fi
+            if [ -n "$stale" ]; then
               unit=$(basename "$dir"); profile=$(dirname "$(dirname "$dir")")
-              echo "removing $dir (incomplete)"; rm -rf "$dir" "$profile/.fingerprint/$unit"
+              echo "removing $dir ($stale)"; rm -rf "$dir" "$profile/.fingerprint/$unit"
             fi
           done
           for dir in target/duckdb-sources/*/; do

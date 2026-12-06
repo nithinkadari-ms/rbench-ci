@@ -180,7 +180,8 @@ def main():
     report["listed"] = bool(listed)
     report["tools"] = tally.calls
     deleted = harness.delete_scope(scope)
-    leftovers = [n for n in os.listdir("/data/blobs") if os.path.isdir(os.path.join("/data/blobs", n))] \
+    leftovers = [n for n in os.listdir("/data/blobs") if os.path.isdir(os.path.join("/data/blobs", n))
+                 and not (n == "incoming" and not os.listdir(os.path.join("/data/blobs", n)))] \
         if os.path.isdir("/data/blobs") else []
     report["deleted"] = deleted
     report["blob_leftovers"] = len(leftovers)

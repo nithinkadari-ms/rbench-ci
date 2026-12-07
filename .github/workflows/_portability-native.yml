@@ -246,6 +246,54 @@ jobs:
           $facts
           Set-Content -Path (Join-Path $env:RUNNER_TEMP 'out\postgres.json') -Value $facts -Encoding utf8NoBOM
 
+      # A second, TLS-only cluster of the same PostgreSQL for crates/contextual-store/tests/tls.rs
+      # (the P9 acceptance gate "verified TLS" runs on Windows too), as build.yml's "Postgres
+      # with TLS" on Linux: a throwaway CA, a server certificate for localhost, a client
+      # certificate for the role certuser and an unrelated CA, valid for two days. No secret is
+      # involved; keys are never printed. The Unix-socket test does not exist on Windows.
+      - name: Postgres with TLS (Windows)
+        id: pg_tls
+        if: (success() || failure()) && matrix.shard == 'rest' && runner.os == 'Windows'
+        run: |
+          set -e
+          export MSYS_NO_PATHCONV=1
+          dir="$TMPM/pg-tls"
+          mkdir -p "$dir"
+          cd "$dir"
+          printf '[req]\ndistinguished_name = dn\n[dn]\n[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n' > ca.cnf
+          printf 'basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost\n' > server.ext
+          printf 'basicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nextendedKeyUsage = clientAuth\n' > client.ext
+          for ca in ca other-ca; do
+            openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+              -subj "/CN=Contextual test $ca" -config ca.cnf -extensions v3 -keyout "$ca.key" -out "$ca.crt" 2> /dev/null
+          done
+          for leaf in server:localhost client:certuser; do
+            name="${leaf%%:*}"; cn="${leaf#*:}"
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+              -subj "/CN=$cn" -config ca.cnf -keyout "$name.key" -out "$name.csr" 2> /dev/null
+            openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+              -extfile "$name.ext" -out "$name.crt" 2> /dev/null
+          done
+          pgroot="${PGROOT:-C:/Program Files/PostgreSQL/17}"
+          pgbin="$(cygpath -u "$pgroot")/bin"
+          printf 'contextual\n' > pw
+          "$pgbin/initdb" -D "$dir/data" -U contextual --pwfile=pw -A scram-sha-256 -E UTF8 --locale=C \
+            > "$OUT/logs/pg-tls-initdb.log" 2>&1
+          rm -f pw
+          cp server.crt server.key ca.crt data/
+          printf 'hostssl all certuser all cert\nhostssl all all all scram-sha-256\n' > data/pg_hba.conf
+          printf "port = 5433\nlisten_addresses = 'localhost'\nssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\nssl_ca_file = 'ca.crt'\n" >> data/postgresql.conf
+          "$pgbin/pg_ctl" -D "$dir/data" -l "$OUT/logs/pg-tls.log" -w start > /dev/null
+          PGPASSWORD=contextual "$pgbin/psql" "postgresql://contextual@localhost:5433/postgres?sslmode=require" \
+            -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE contextual_test ENCODING 'UTF8' TEMPLATE template0" \
+            -c "CREATE ROLE certuser LOGIN"
+          {
+            echo "CONTEXTUAL_TEST_POSTGRES_TLS_URL=postgres://contextual:contextual@localhost:5433/contextual_test"
+            echo "CONTEXTUAL_TEST_POSTGRES_TLS_CERTS=$dir"
+            echo "CONTEXTUAL_REQUIRE_POSTGRES_TLS=1"
+          } >> "$GITHUB_ENV"
+          echo "TLS-only Postgres on port 5433 (server certificate for localhost)"
+
       - name: Build
         id: build
         if: (success() || failure()) && matrix.shard == 'prepare'
@@ -350,6 +398,13 @@ jobs:
             fi
           fi
           if [ "${#test_args[@]}" -gt 0 ]; then
+            # Each passing test's own output stays in the log (--show-output) for the P9
+            # acceptance check of skipped tests.
+            case " ${test_args[*]} " in
+              *" -- "*) ;;
+              *) test_args+=(--) ;;
+            esac
+            test_args+=(--show-output)
             python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" \
               --manifest "$OUT/ran.tsv" -- "${cargo_test[@]}" "${test_args[@]}" || status=1
           fi
@@ -551,6 +606,31 @@ jobs:
           fi
           exit $status
 
+      # The agent and evidence runners' unit tests on Windows (build.yml runs them on Linux),
+      # each test's outcome recorded for the P9 acceptance check in portability.yml's coverage.
+      - name: Agent and evidence unit tests
+        id: agent_tests
+        if: (success() || failure()) && matrix.shard == 'worker' && runner.os == 'Windows'
+        timeout-minutes: 30
+        env:
+          CONTEXTUAL_REQUIRE_ANTHROPIC_SDK: "1"
+          PYTHONUTF8: "1"
+        run: |
+          "$VPY" -m pip install --quiet "$(grep -E '^anthropic==' eval/agent/requirements.txt)"
+          status=0
+          for t in eval/agent/test_run_agent.py eval/evidence/test_evidence.py; do
+            name=$(basename "$t" .py)
+            if "$VPY" eval/replay/run_unittests.py "$t" --verbose --record "$OUT/logs/$name.json" \
+                 > "$OUT/logs/$name.log" 2>&1; then
+              echo "$t: $(grep -E '^(Ran|OK)' "$OUT/logs/$name.log" | tr '\n' ' ')"
+            else
+              status=1
+              echo "$t: FAILED ($(grep -cE '^(FAIL|ERROR): ' "$OUT/logs/$name.log") failing test(s))"
+              grep -E '^(FAIL|ERROR): ' "$OUT/logs/$name.log" | cut -d'(' -f1 | head -40
+            fi
+          done
+          exit $status
+
       - name: Parse sample
         id: parse
         if: (success() || failure()) && matrix.shard == 'ingest'
@@ -627,6 +707,8 @@ jobs:
         if: always()
         env:
           S_postgres: ${{ steps.pg_linux.outcome }}${{ steps.pg_macos.outcome }}${{ steps.pg_windows.outcome }}
+          S_postgres_tls: ${{ steps.pg_tls.outcome }}
+          S_agent_tests: ${{ steps.agent_tests.outcome }}
           S_build: ${{ steps.build.outcome }}
           S_pyext_cargo: ${{ steps.pyext_cargo.outcome }}
           S_clippy: ${{ steps.clippy.outcome }}
@@ -646,8 +728,8 @@ jobs:
               "prepare": "build renderers corpus_checkout",
               "ingest": "parse parse_crlf eol",
               "edge-render": "render corpus_eval",
-              "worker": "pyext_cargo python_smoke",
-              "rest": "postgres test clippy",
+              "worker": "pyext_cargo python_smoke agent_tests",
+              "rest": "postgres postgres_tls test clippy",
           }
           stages = {k: os.environ["S_" + k].replace("skipped", "") or "skipped" for k in owned[sys.argv[2]].split()}
           json.dump(stages, open(sys.argv[1], "w"), indent=1, sort_keys=True)
@@ -663,11 +745,15 @@ jobs:
           cd "${TMPM:-$RUNNER_TEMP}"
           if [ -d out ] && [ -n "$ARTIFACT_KEY" ]; then
             tar czf - out | "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$ARTIFACT.tgz.enc"
-            # Coverage only needs the manifests. Full logs, including core backtraces,
-            # are available in the encrypted portability parts.
+            # Coverage needs the manifests, and the P9 acceptance check the test logs and the
+            # recorded Python outcomes. Full logs, including core backtraces, are available in
+            # the encrypted portability parts.
             members=(out/ran.tsv)
             if [ "$SHARD" = rest ]; then members+=(out/expected.tsv out/expected-doc.txt); fi
             for manifest in "${members[@]}"; do [ -f "$manifest" ] || exit 0; done
+            for log in out/logs/test.log out/logs/smoke.log out/logs/test_run_agent.json out/logs/test_evidence.json; do
+              if [ -f "$log" ]; then members+=("$log"); fi
+            done
             tar czf - "${members[@]}" | \
               "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$SHARD_ARTIFACT.tgz.enc"
           fi

@@ -9,6 +9,8 @@ name: portability
 # portability/ to _ci/portability.
 # Logs carry counts, statuses, test names and build-error locations only; everything else (full
 # logs, trees, page images, per-file comparisons) goes into encrypted artifacts.
+# The coverage job also checks the P9 acceptance gates (eval/replay/acceptance.json) on Windows
+# from the same runs' logs: every required test ran and passed, none ignored or skipped.
 
 on:
   workflow_dispatch:
@@ -285,6 +287,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: |
+            eval/replay
+            crates/contextual-py/tests
+
       - uses: actions/download-artifact@v4
         with:
           pattern: shard-*
@@ -307,10 +320,8 @@ jobs:
             for shard in $SHARDS; do
               name="shard-$platform-$shard"
               file="$name/$name.tgz.enc"
-              members=(out/ran.tsv)
-              if [ "$shard" = rest ]; then members+=(out/expected.tsv out/expected-doc.txt); fi
               if [ ! -f "$file" ] || ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$file" | \
-                tar xzf - -C "$name" "${members[@]}"; then
+                tar xzf - -C "$name"; then
                 echo "::error::could not read manifests for $platform/$shard"
                 status=1
               fi
@@ -381,6 +392,26 @@ jobs:
           sys.exit(0 if all(results) and not unexpected else 1)
           PY
           exit "$status"
+
+      # Reads the logs the step above unpacked (shard-<platform>-<shard>/out/logs); nothing runs
+      # again here. Linux is checked by build.yml's acceptance job.
+      - name: P9 acceptance gates on Windows
+        if: always()
+        env:
+          PLATFORM: windows-x64
+        run: |
+          set -eo pipefail
+          shards="$RUNNER_TEMP/shards"
+          cargo_logs=()
+          for shard in ingest edge-render worker rest; do
+            cargo_logs+=(--cargo-log "$shards/shard-$PLATFORM-$shard/out/logs/test.log")
+          done
+          worker="$shards/shard-$PLATFORM-worker/out/logs"
+          python3 source/eval/replay/acceptance.py --platform windows --source source \
+            --expected "$shards/shard-$PLATFORM-rest/out/expected.tsv" "${cargo_logs[@]}" \
+            --unittest "eval/agent/test_run_agent.py=$worker/test_run_agent.json" \
+            --unittest "eval/evidence/test_evidence.py=$worker/test_evidence.json" \
+            --smoke-log "$worker/smoke.log" | tee -a "$GITHUB_STEP_SUMMARY"
 
   compare:
     name: compare

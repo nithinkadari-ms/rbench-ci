@@ -1,0 +1,202 @@
+name: replay
+
+# P9 (scope-c5.md): the candidate against checkpoint 4. Each part builds checkpoint 4 (b21228a)
+# on its machine, makes its golden observations by running it on the same public inputs, then
+# runs the candidate and compares (eval/replay in the candidate's tree; deliberate presentation
+# changes are listed in eval/replay/deliberate-changes.md):
+#   reads          search, grep, scan, get_table, get_outline, list_files and read_all on the
+#                  fixture set and the checked-in benchmark read plans
+#   large          D5 TG7: grep and scan over a 40 MiB stored CSV text table
+#   benchmark-sql  every SQL statement of the checkpoint-4 benchmark plans
+#   analyze        every SQL call of b21228a's analyze.rs, captured on both builds
+#   backing        D4 TQ3 and TQ6 (eval/replay/backing_probe, built on both trees)
+#   storage        a schema-10 store written by b21228a and a schema-12 store written by
+#                  7075c57: cutover, the old writers fenced out, answers, render, crop, SQL,
+#                  refused re-index, replacement and deletion; D2 TD10 with both real probes
+#                  (CONTEXTUAL_REQUIRE_STORE_PROBE=1); Linux and Windows
+#   end-to-end     contested form value, versions A/B/C, chat deleted and re-created under its
+#                  key; Linux and Windows
+# Every part runs on its own machine (9 at once). Logs carry counts and statuses only; logs,
+# goldens, observations and diffs are in one encrypted artifact per part (replay-<part>-<OS>).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Candidate branch or commit of the source repository (the baselines b21228a and 7075c57 are fixed)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: replay-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PYTHONUTF8: "1"
+
+jobs:
+  # The replay tools' own checks (no build): reading public output, the SQL corpus capture,
+  # the acceptance gate's log checks and the backing replay's reading checks.
+  self-test:
+    name: self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Replay tool checks
+        run: |
+          set -o pipefail
+          python3 eval/replay/test_replay.py 2>&1 | tail -3
+
+  replay:
+    name: ${{ matrix.part }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        include:
+          - { part: reads, os: ubuntu-latest }
+          - { part: large, os: ubuntu-latest }
+          - { part: benchmark-sql, os: ubuntu-latest }
+          - { part: analyze, os: ubuntu-latest }
+          - { part: backing, os: ubuntu-latest }
+          - { part: storage, os: ubuntu-latest }
+          - { part: end-to-end, os: ubuntu-latest }
+          - { part: storage, os: windows-latest }
+          - { part: end-to-end, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-p9
+      PART: ${{ matrix.part }}
+    steps:
+      - name: Git settings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+        with:
+          path: _ci
+          sparse-checkout: |
+            .github/scripts
+            portability
+          persist-credentials: false
+
+      # Full history: the worktrees of b21228a and 7075c57 come from it.
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+
+      - name: Baselines present
+        working-directory: source
+        run: |
+          for commit in b21228ab889fc339c644677e5551a3b3a519f69a 7075c577556544d7ad678e7f444d9cbd67745b71; do
+            git cat-file -e "$commit^{commit}" || { echo "::error::$commit is not in the source history"; exit 1; }
+          done
+          echo "candidate $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Toolchain
+        working-directory: source
+        run: |
+          rustup toolchain install
+          rustc -vV | grep -E '^(release|host):' | tr '\n' ' '
+          echo
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source -> ../target-p9
+          shared-key: replay-${{ matrix.part }}
+          cache-on-failure: true
+
+      - name: Drop half-built build-script outputs
+        run: python _ci/portability/clean_stale_build.py "$CARGO_TARGET_DIR"
+
+      - uses: actions/cache@v4
+        if: matrix.part != 'analyze'
+        with:
+          path: source/.models
+          key: replay-models-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('source/models/manifest.json') }}
+
+      - name: Models
+        if: matrix.part != 'analyze'
+        working-directory: source
+        run: |
+          mkdir -p "$RUNNER_TEMP/p9-results/logs"
+          status=0
+          python scripts/fetch_models.py > "$RUNNER_TEMP/p9-results/logs/models.log" 2>&1 || status=$?
+          tail -1 "$RUNNER_TEMP/p9-results/logs/models.log"
+          models=$(pwd)/.models
+          if command -v cygpath > /dev/null 2>&1; then models=$(cygpath -m "$models"); fi
+          echo "CONTEXTUAL_MODELS_DIR=$models" >> "$GITHUB_ENV"
+          exit $status
+
+      - name: Python packages
+        if: matrix.part != 'analyze' && matrix.part != 'backing'
+        run: python -m pip install --quiet maturin==1.8.3 "psycopg[binary]==3.2.9"
+
+      - name: PostgreSQL
+        if: matrix.part != 'analyze' && matrix.part != 'backing'
+        run: python _ci/.github/scripts/p9_postgres.py
+
+      - name: Replay
+        id: replay
+        timeout-minutes: 240
+        run: python _ci/.github/scripts/p9_replay.py "$PART" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt artifact
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          NAME: replay-${{ matrix.part }}-${{ runner.os }}
+        run: |
+          if [ -d "$RUNNER_TEMP/p9-results" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - -C "$RUNNER_TEMP" p9-results | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/$NAME.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: replay-${{ matrix.part }}-${{ runner.os }}
+          path: ${{ runner.temp }}/replay-${{ matrix.part }}-${{ runner.os }}.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gate:
+    name: replay
+    needs: [self-test, replay]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(echo "$NEEDS" | jq '[.[] | select(.result != "success")] | length')" = 0

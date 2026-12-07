@@ -5,8 +5,9 @@ name: build
 # the e2e example), renderers (build, offline check, licences, notices), python (bindings and the
 # agent evaluation) and corpus (parse corpus evaluation and the optional office scan and Cohere
 # evaluation). `coverage` proves the shards ran exactly the test targets the full test build has,
-# `eval-out` joins the evaluation outputs into one encrypted artifact, and `gate` fails unless
-# every job succeeded.
+# `acceptance` proves from the same runs' logs that every test the P9 manifest
+# (eval/replay/acceptance.json) requires ran and passed without skipping, `eval-out` joins the
+# evaluation outputs into one encrypted artifact, and `gate` fails unless every job succeeded.
 
 on:
   workflow_dispatch:
@@ -362,9 +363,12 @@ jobs:
           out="$RUNNER_TEMP/shard-$SHARD"
           mkdir -p "$out"
           # `cargo test --workspace --all-features --no-fail-fast` for this shard; its output is
-          # kept for the coverage check.
+          # kept for the coverage and acceptance checks. With --show-output the log also holds
+          # what each passing test printed (a "skipping" notice among it) for the acceptance
+          # check; the console leaves those blocks out, as before.
           shard_test() {
-            cargo test --workspace "$@" 2>&1 | tee -a "$out/test.log" || status=1
+            cargo test --workspace "$@" 2>&1 | tee -a "$out/test.log" | \
+              awk '/^successes:$/ { hide = 1; next } /^(failures:|test result: )/ { hide = 0 } !hide { print; fflush() }' || status=1
           }
           case "$SHARD" in
             rest)
@@ -399,11 +403,11 @@ jobs:
               cargo test --workspace --all-features --no-fail-fast $(for t in $PINNED; do printf -- '--test %s ' "$t"; done) -- --list > "$RUNNER_TEMP/pinned.txt" || status=1
               skips=$(sed -n 's/^\(.*\): test$/--skip \1/p' "$RUNNER_TEMP/pinned.txt" | sort -u | tr '\n' ' ')
               echo "skipping $(echo "$skips" | wc -w | awk '{print $1/2}') tests of the pinned integration tests"
-              shard_test --all-features --no-fail-fast -- --exact $skips
+              shard_test --all-features --no-fail-fast -- --exact --show-output $skips
               cargo test -p contextual-worker --example e2e || status=1
               ;;
             *)
-              shard_test --all-features --no-fail-fast $(for t in $TESTS; do printf -- '--test %s ' "$t"; done)
+              shard_test --all-features --no-fail-fast $(for t in $TESTS; do printf -- '--test %s ' "$t"; done) -- --show-output
               ;;
           esac
           exit $status
@@ -616,7 +620,9 @@ jobs:
           . "$RUNNER_TEMP/venv/bin/activate"
           pip install --quiet maturin==1.8.3
           maturin develop --quiet -m crates/contextual-py/Cargo.toml
-          python crates/contextual-py/tests/smoke.py
+          mkdir -p "$RUNNER_TEMP/acceptance"
+          set -o pipefail
+          python crates/contextual-py/tests/smoke.py 2>&1 | tee "$RUNNER_TEMP/acceptance/smoke.log"
 
       - &corpus
         name: Corpus
@@ -633,7 +639,22 @@ jobs:
         run: |
           . "$RUNNER_TEMP/venv/bin/activate"
           pip install --quiet "$(grep -E '^anthropic==' eval/agent/requirements.txt)"
-          CONTEXTUAL_REQUIRE_ANTHROPIC_SDK=1 python eval/agent/test_run_agent.py
+          # The agent and evidence runners' unit tests, each test's outcome recorded for the
+          # acceptance check (full output in the encrypted acceptance-python artifact).
+          mkdir -p "$RUNNER_TEMP/acceptance"
+          unit_status=0
+          for t in eval/agent/test_run_agent.py eval/evidence/test_evidence.py; do
+            name=$(basename "$t" .py)
+            if CONTEXTUAL_REQUIRE_ANTHROPIC_SDK=1 python eval/replay/run_unittests.py "$t" --verbose \
+                 --record "$RUNNER_TEMP/acceptance/$name.json" > "$RUNNER_TEMP/acceptance/$name.log" 2>&1; then
+              echo "$t: $(grep -E '^(Ran|OK)' "$RUNNER_TEMP/acceptance/$name.log" | tr '\n' ' ')"
+            else
+              unit_status=1
+              echo "::error::$t: $(grep -cE '^(FAIL|ERROR): ' "$RUNNER_TEMP/acceptance/$name.log") failing test(s)"
+              grep -E '^(FAIL|ERROR): ' "$RUNNER_TEMP/acceptance/$name.log" | cut -d'(' -f1 | head -40
+            fi
+          done
+          test "$unit_status" = 0
           config="$RUNNER_TEMP/agent-eval.toml"
           {
             echo '[parser]'
@@ -722,6 +743,23 @@ jobs:
         if: always() && github.event_name == 'workflow_dispatch' && inputs.agent_eval
         run: |
           if [ -f eval-out/agent-llm/agent-report.md ]; then cat eval-out/agent-llm/agent-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Encrypt artifact acceptance-python
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          if [ -d "$RUNNER_TEMP/acceptance" ] && [ -n "$ARTIFACT_KEY" ]; then
+            tar czf - -C "$RUNNER_TEMP" acceptance | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/acceptance-python.tgz.enc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-python
+          path: ${{ runner.temp }}/acceptance-python.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
 
       # This job's part of eval-out; the eval-out job joins the parts into the eval-out artifact.
       - name: Encrypt artifact eval-out-agent
@@ -881,6 +919,67 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  acceptance:
+    name: acceptance gates
+    needs: [test, python]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            eval/replay
+            crates/contextual-py/tests
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: ${{ runner.temp }}/shards
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: acceptance-python
+          path: ${{ runner.temp }}/acceptance-python
+
+      # The P9 manifest (eval/replay/acceptance.json) against the logs of the test shards and
+      # of the python job: every required test ran and passed, none ignored or skipped.
+      # Nothing runs again here.
+      - name: Every required test passed on Linux
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          SHARDS: large-csv edge-render worker rest
+        run: |
+          set -eo pipefail
+          if [ -z "$ARTIFACT_KEY" ]; then
+            echo "::error::the ARTIFACT_KEY secret is needed to read the test logs"
+            exit 1
+          fi
+          logs="$RUNNER_TEMP/logs"
+          mkdir -p "$logs"
+          cargo_logs=()
+          for s in $SHARDS; do
+            f="$RUNNER_TEMP/shards/shard-$s/shard-$s.tgz.enc"
+            if [ -f "$f" ]; then
+              openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$logs"
+            fi
+            cargo_logs+=(--cargo-log "$logs/shard-$s/test.log")
+          done
+          f="$RUNNER_TEMP/acceptance-python/acceptance-python.tgz.enc"
+          if [ -f "$f" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$logs"
+          fi
+          python3 eval/replay/acceptance.py --platform linux --source . \
+            --expected "$logs/shard-rest/expected.tsv" "${cargo_logs[@]}" \
+            --unittest "eval/agent/test_run_agent.py=$logs/acceptance/test_run_agent.json" \
+            --unittest "eval/evidence/test_evidence.py=$logs/acceptance/test_evidence.json" \
+            --smoke-log "$logs/acceptance/smoke.log" | tee -a "$GITHUB_STEP_SUMMARY"
+
   coverage:
     name: test coverage
     needs: test
@@ -1020,7 +1119,7 @@ jobs:
 
   gate:
     name: build
-    needs: [lint, test, renderers, python, corpus, coverage, eval-out]
+    needs: [lint, test, renderers, python, corpus, coverage, acceptance, eval-out]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

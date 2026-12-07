@@ -280,11 +280,31 @@ jobs:
               *) echo "::error::test_env entry must be CONTEXTUAL_NAME=value"; exit 1 ;;
             esac
           done
+          cores=""
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # A crashing test process leaves a core; its all-thread backtrace goes to the
+            # encrypted artifact (logs/cores.txt), the core itself is not kept.
+            cores="$RUNNER_TEMP/cores"; mkdir -p "$cores"
+            sudo sysctl -q -w kernel.core_pattern="$cores/core.%e.%p" || cores=""
+            ulimit -c unlimited || cores=""
+          fi
           status=0
           python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" -- \
             cargo test --workspace --exclude contextual-py --all-features --no-fail-fast || status=1
           python "$CI_DIR/run_tests.py" --name test-e2e-example --log "$OUT/logs/test-e2e.log" --summary "$OUT/tests.json" -- \
             cargo test -p contextual-worker --example e2e || status=1
+          if [ -n "$cores" ] && ls "$cores"/core.* >/dev/null 2>&1; then
+            echo "core files: $(ls "$cores" | wc -l)"
+            command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null
+            for core in "$cores"/core.*; do
+              exe=$(file -b "$core" | sed -n "s/.*execfn: '\([^']*\)'.*/\1/p")
+              {
+                echo "=== $core (executable: $exe)"
+                gdb -batch -ex "info threads" -ex "thread apply all bt 40" "$exe" "$core" 2>&1
+              } >> "$OUT/logs/cores.txt"
+              rm -f "$core"
+            done
+          fi
           exit $status
 
       - uses: actions/cache/restore@v4

@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: ""
+      test_env:
+        description: "Extra environment for the tests, NAME=value per line (names must start with CONTEXTUAL_)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -115,11 +120,20 @@ jobs:
         if: success() || failure()
         env:
           TESTS: ${{ inputs.tests }}
+          TEST_ENV: ${{ inputs.test_env }}
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
           CONTEXTUAL_REQUIRE_CORPUS: "1"
           CONTEXTUAL_REQUIRE_MODELS: "1"
         run: |
+          while IFS= read -r pair; do
+            pair="${pair%$'\r'}"
+            [ -z "${pair// }" ] && continue
+            case "$pair" in
+              CONTEXTUAL_[A-Z0-9_]*=*) export "$pair"; echo "test env: ${pair%%=*}" ;;
+              *) echo "::error::test_env entry must be CONTEXTUAL_NAME=value"; exit 1 ;;
+            esac
+          done <<< "$TEST_ENV"
           status=0
           while IFS= read -r line; do
             line="${line%$'\r'}"

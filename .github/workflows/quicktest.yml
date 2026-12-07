@@ -2,8 +2,10 @@ name: quicktest
 
 # Fast targeted check for a fix branch: format, clippy on every target, then only the tests
 # named in `tests` (one `cargo test` argument list per line, e.g.
-# "-p contextual-tools --test tools first_section"). Models and Postgres are set up as in the
-# full build, so model-gated and database tests run instead of skipping. Not a replacement for
+# "-p contextual-tools --test tools first_section"). Each line runs on its own machine in
+# parallel (format and clippy on one more), so a run takes as long as its slowest line. Models
+# and Postgres are set up as in the full build, so model-gated and database tests run instead of
+# skipping. Not a replacement for
 # build.yml: the full build still runs every test before anything merges.
 
 on:
@@ -39,7 +41,61 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lines: ${{ steps.lines.outputs.lines }}
+      any: ${{ steps.lines.outputs.any }}
+    steps:
+      - id: lines
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          lines = [l.strip() for l in os.environ["TESTS"].splitlines() if l.strip()]
+          print("lines=" + json.dumps([{"index": i, "line": l} for i, l in enumerate(lines)]))
+          print("any=" + ("true" if lines else "false"))
+          EOF
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - uses: Swatinem/rust-cache@v2
+        if: success() || failure()
+        with:
+          shared-key: quicktest-lint
+          cache-on-failure: false
+
+      - name: Clippy (all targets)
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings
+
   quick:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    name: test ${{ matrix.index }}
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.lines) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -69,14 +125,12 @@ jobs:
           rustup toolchain install
           rustc --version
 
-      - name: Format
-        run: cargo fmt --all -- --check
-
       - uses: Swatinem/rust-cache@v2
         if: success() || failure()
         with:
           shared-key: quicktest
           cache-on-failure: false
+          save-if: ${{ matrix.index == 0 }}
 
       - name: Drop half-built build-script outputs
         if: success() || failure()
@@ -112,14 +166,10 @@ jobs:
         if: success() || failure()
         run: python3 scripts/fetch_models.py
 
-      - name: Clippy (all targets)
-        if: success() || failure()
-        run: cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings
-
-      - name: Targeted tests
+      - name: Targeted test
         if: success() || failure()
         env:
-          TESTS: ${{ inputs.tests }}
+          LINE: ${{ matrix.line }}
           TEST_ENV: ${{ inputs.test_env }}
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
@@ -134,13 +184,8 @@ jobs:
               *) echo "::error::test_env entry must be CONTEXTUAL_NAME=value"; exit 1 ;;
             esac
           done <<< "$TEST_ENV"
-          status=0
-          while IFS= read -r line; do
-            line="${line%$'\r'}"
-            [ -z "${line// }" ] && continue
-            read -ra args <<< "$line"
-            echo "::group::cargo test ${args[*]}"
-            cargo test --all-features "${args[@]}" || status=1
-            echo "::endgroup::"
-          done <<< "$TESTS"
-          exit $status
+          # Tests that start the worker binary (tools, pool) find it built on every machine.
+          cargo build --all-features -p contextual-worker --bins
+          read -ra args <<< "$LINE"
+          echo "cargo test --all-features ${args[*]}"
+          cargo test --all-features "${args[@]}"

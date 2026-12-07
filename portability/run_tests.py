@@ -4,6 +4,8 @@ Printed: the command's exit status, `test result:` totals summed over test binar
 of failed tests, how many tests skipped themselves ("skipping:"), and for build errors the
 `error[...]` headlines with their `-->` locations (no source lines, no test output). The full
 log stays in the artifact. Exit status is the command's.
+
+With --manifest, also writes the test executable and doc-test records used by the shard gate.
 """
 
 import argparse
@@ -15,6 +17,9 @@ import sys
 import time
 
 RESULT = re.compile(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out")
+RUNNING = re.compile(r"^\s+Running (.+) \((.+)\)$")
+DOC_TEST = re.compile(r"^\s+Doc-tests (\S+)$")
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 FAILED = re.compile(r"^test (\S+) \.\.\. FAILED")
 ERROR = re.compile(r"^error(\[E\d+\])?: ")
 WARNING_LINE = re.compile(r"^warning: ")
@@ -27,6 +32,7 @@ def main():
     parser.add_argument("--name", required=True)
     parser.add_argument("--log", required=True)
     parser.add_argument("--summary", required=True)
+    parser.add_argument("--manifest")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
@@ -41,11 +47,29 @@ def main():
     failed, errors, skipped, warnings = [], [], 0, 0
     linker = {}
     current_error = None
+    runs = []
+    current_run = None
     with open(args.log, "r", encoding="utf-8", errors="replace") as log:
         for line in log:
             line = line.rstrip("\n")
+            if args.manifest:
+                line = ANSI.sub("", line)
+                running = RUNNING.match(line)
+                doc_test = DOC_TEST.match(line)
+                if running or doc_test:
+                    if running:
+                        exe = os.path.basename(running[2].strip('"'))
+                        current_run = ["exec", exe, running[1]]
+                    else:
+                        current_run = ["doc", doc_test[1], "doc-tests"]
+                    current_run.extend(["-"] * 5)
+                    runs.append(current_run)
             found = RESULT.search(line)
             if found:
+                if current_run is not None and found.start() == 0:
+                    result, passed, failures, ignored, _, filtered = found.groups()
+                    current_run[3:] = [result, passed, failures, ignored, filtered]
+                    current_run = None
                 totals["binaries"] += 1
                 totals["passed"] += int(found.group(2))
                 totals["failed"] += int(found.group(3))
@@ -70,6 +94,9 @@ def main():
             if found and current_error is not None:
                 errors[-1] = current_error + "  --> " + found.group(1)
                 current_error = None
+    if args.manifest:
+        with open(args.manifest, "w", encoding="utf-8") as manifest:
+            manifest.writelines("\t".join(run) + "\n" for run in runs)
     summary = {
         "name": args.name,
         "command": " ".join(command),

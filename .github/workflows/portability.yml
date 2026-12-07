@@ -8,7 +8,7 @@ name: portability
 # Layout in this repository: this file at .github/workflows/portability.yml, the scripts, the
 # Dockerfile and Dockerfile.dockerignore in portability/ (checked out to _ci/portability).
 # Logs carry counts, statuses, test names and build-error locations only; everything else (full
-# logs, trees, page images, per-file comparisons) is in one encrypted artifact per job.
+# logs, trees, page images, per-file comparisons) goes into encrypted artifacts.
 
 on:
   workflow_dispatch:
@@ -56,12 +56,14 @@ env:
 
 jobs:
   native:
-    name: ${{ matrix.platform }}
+    name: ${{ matrix.platform }} (${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix:
+        platform: [linux-x64, linux-arm64, macos-arm64, windows-x64]
+        shard: [ingest, edge-render, worker, rest]
         include:
           - platform: linux-x64
             os: ubuntu-latest
@@ -71,6 +73,9 @@ jobs:
             os: macos-latest
           - platform: windows-x64
             os: windows-latest
+    env:
+      SHARD_ARTIFACT: shard-${{ matrix.platform }}-${{ matrix.shard }}
+      ARTIFACT: ${{ matrix.shard == 'rest' && format('portability-{0}', matrix.platform) || format('shard-{0}-{1}', matrix.platform, matrix.shard) }}
     defaults:
       run:
         shell: bash
@@ -132,6 +137,7 @@ jobs:
           python-version: "3.12"
 
       - name: Venv
+        if: matrix.shard == 'rest'
         run: |
           python -m venv "$TMPM/venv"
           if [ -d "$TMPM/venv/Scripts" ]; then vpy="$TMPM/venv/Scripts/python$EXE"; else vpy="$TMPM/venv/bin/python"; fi
@@ -139,6 +145,7 @@ jobs:
           echo "VPY=$vpy" >> "$GITHUB_ENV"
 
       - name: Runner
+        if: matrix.shard == 'rest'
         run: python "$CI_DIR/platform_info.py" --meta "$OUT/meta.json" --platform "${{ matrix.platform }}"
 
       - name: Toolchain
@@ -157,6 +164,8 @@ jobs:
         with:
           key: ${{ matrix.platform }}
           cache-on-failure: true
+          # rest builds the full test suite, so its cache can serve every shard.
+          save-if: ${{ matrix.shard == 'rest' }}
 
       - name: Drop half-built build-script outputs
         run: python "$CI_DIR/clean_stale_build.py" target
@@ -249,7 +258,7 @@ jobs:
 
       - name: Build
         id: build
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         timeout-minutes: 120
         run: >-
           python "$CI_DIR/run_tests.py" --name build --log "$OUT/logs/build.log" --summary "$OUT/tests.json" --
@@ -259,7 +268,7 @@ jobs:
       # maturin, which adds the platform's extension-module link arguments).
       - name: Plain cargo build of the Python extension
         id: pyext_cargo
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         continue-on-error: true
         run: >-
           python "$CI_DIR/run_tests.py" --name cargo-build-contextual-py --log "$OUT/logs/pyext-cargo.log"
@@ -273,6 +282,7 @@ jobs:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
           TEST_ENV: ${{ inputs.test_env }}
+          SHARD: ${{ matrix.shard }}
         run: |
           for pair in $TEST_ENV; do
             case "$pair" in
@@ -288,11 +298,75 @@ jobs:
             sudo sysctl -q -w kernel.core_pattern="$cores/core.%e.%p" || cores=""
             ulimit -c unlimited || cores=""
           fi
+          # As in build.yml, select named binaries from the workspace so features match the full
+          # build. The rest shard runs that full suite with the pinned tests skipped by exact name.
+          ingest="ingest_job"
+          edge_render="large_csv edge_files render corpus"
+          worker="tables trust forms formulas charts pool tools"
+          case "$SHARD" in
+            ingest) targets="$ingest" ;;
+            edge-render) targets="$edge_render" ;;
+            worker) targets="$worker" ;;
+            rest) targets="$ingest $edge_render $worker" ;;
+            *) echo "::error::unknown test shard $SHARD"; exit 1 ;;
+          esac
+          cargo_test=(cargo test --workspace --exclude contextual-py --all-features --no-fail-fast)
+          test_args=()
+          for target in $targets; do test_args+=(--test "$target"); done
           status=0
-          python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" -- \
-            cargo test --workspace --exclude contextual-py --all-features --no-fail-fast || status=1
-          python "$CI_DIR/run_tests.py" --name test-e2e-example --log "$OUT/logs/test-e2e.log" --summary "$OUT/tests.json" -- \
-            cargo test -p contextual-worker --example e2e || status=1
+          if [ "$SHARD" = rest ]; then
+            if "${cargo_test[@]}" --no-run --message-format=json-render-diagnostics > "$OUT/logs/all-targets.json" 2> "$OUT/logs/test-inventory.log" &&
+               cargo metadata --format-version 1 --no-deps > "$OUT/logs/metadata.json" 2>> "$OUT/logs/test-inventory.log"; then
+              python -I - "$OUT" <<'PY' || status=1
+          import json, pathlib, sys
+          out = pathlib.Path(sys.argv[1])
+          rows = set()
+          with (out / "logs/all-targets.json").open(encoding="utf-8") as build:
+              for line in build:
+                  if not line.startswith("{"):
+                      continue
+                  m = json.loads(line)
+                  if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
+                      exe = pathlib.Path(m["executable"]).name
+                      pkg = pathlib.Path(m["manifest_path"]).parent.name
+                      rows.add((exe, pkg, "/".join(m["target"]["kind"]), m["target"]["name"]))
+          meta = json.loads((out / "logs/metadata.json").read_text(encoding="utf-8"))
+          docs = {
+              t["name"].replace("-", "_")
+              for p in meta["packages"] if p["name"] != "contextual-py"
+              for t in p["targets"]
+              if t.get("doctest") and set(t["kind"]) & {"lib", "rlib", "proc-macro"}
+          }
+          (out / "expected.tsv").write_text("".join("\t".join(r) + "\n" for r in sorted(rows)), encoding="utf-8")
+          (out / "expected-doc.txt").write_text("".join(d + "\n" for d in sorted(docs)), encoding="utf-8")
+          print(f"{len(rows)} test executables, {len(docs)} doc-test crates")
+          PY
+            else
+              echo "::error::could not list the full test build (see logs/test-inventory.log in the artifact)"
+              status=1
+            fi
+            if "${cargo_test[@]}" "${test_args[@]}" -- --list > "$OUT/logs/pinned.txt" 2> "$OUT/logs/pinned.log"; then
+              test_args=(-- --exact)
+              while IFS= read -r entry; do
+                case "${entry%$'\r'}" in
+                  *': test'|*': benchmark') test_args+=(--skip "${entry%:*}") ;;
+                esac
+              done < "$OUT/logs/pinned.txt"
+              echo "skipping $(((${#test_args[@]} - 2) / 2)) tests of the pinned integration tests"
+            else
+              echo "::error::could not list the pinned tests (see logs/pinned.log in the artifact)"
+              test_args=()
+              status=1
+            fi
+          fi
+          if [ "${#test_args[@]}" -gt 0 ]; then
+            python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" \
+              --manifest "$OUT/ran.tsv" -- "${cargo_test[@]}" "${test_args[@]}" || status=1
+          fi
+          if [ "$SHARD" = rest ]; then
+            python "$CI_DIR/run_tests.py" --name test-e2e-example --log "$OUT/logs/test-e2e.log" --summary "$OUT/tests.json" -- \
+              cargo test -p contextual-worker --example e2e || status=1
+          fi
           if [ -n "$cores" ] && ls "$cores"/core.* >/dev/null 2>&1; then
             echo "core files: $(ls "$cores" | wc -l)"
             command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null
@@ -309,14 +383,14 @@ jobs:
 
       - uses: actions/cache/restore@v4
         id: renderers_cache
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         with:
           path: ${{ runner.temp }}/renderers
           key: renderers-${{ matrix.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-v1
 
       - name: Build renderers
         id: renderers
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         timeout-minutes: 60
         run: |
           status=0
@@ -326,14 +400,14 @@ jobs:
           exit $status
 
       - uses: actions/cache/save@v4
-        if: (success() || failure()) && steps.renderers.outcome == 'success' && steps.renderers_cache.outputs.cache-hit != 'true'
+        if: (success() || failure()) && matrix.shard == 'rest' && steps.renderers.outcome == 'success' && steps.renderers_cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/renderers
           key: renderers-${{ matrix.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-v1
 
       - name: Corpus
         id: corpus
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         run: |
           git clone --quiet --depth 1 --branch "$DOCLING_TAG" --filter=blob:none --sparse \
             https://github.com/docling-project/docling.rs.git "$CORPUS"
@@ -342,7 +416,7 @@ jobs:
 
       - name: Line endings
         id: eol
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         run: |
           extra=""
           if [ "$RUNNER_OS" = Windows ]; then
@@ -356,7 +430,7 @@ jobs:
       # temporary paths (smoke_compat.py) to see whether anything beyond its TOML paths breaks.
       - name: Python bindings
         id: python
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         timeout-minutes: 60
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
@@ -378,7 +452,7 @@ jobs:
 
       - name: Parse sample
         id: parse
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         timeout-minutes: 150
         env:
           PARSE_ENV: ${{ inputs.parse_env }}
@@ -389,7 +463,7 @@ jobs:
 
       - name: Parse CRLF copies
         id: parse_crlf
-        if: (success() || failure()) && runner.os == 'Windows'
+        if: (success() || failure()) && matrix.shard == 'rest' && runner.os == 'Windows'
         timeout-minutes: 30
         env:
           PARSE_ENV: ${{ inputs.parse_env }}
@@ -400,7 +474,7 @@ jobs:
 
       - name: Render sample pages
         id: render
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         run: >-
           python "$CI_DIR/render_sample.py" --worker "$WS/target/debug/contextual-worker$EXE"
           --docx-renderer "$RENDERERS/wordcraft-cli$EXE" --pptx-renderer "$RENDERERS/deckcraft-cli$EXE"
@@ -410,7 +484,7 @@ jobs:
       # and the retrieval evaluation, then clippy (information: warnings in platform-only code).
       - name: Corpus, render and retrieval evaluation
         id: eval
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         timeout-minutes: 90
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
@@ -433,7 +507,7 @@ jobs:
 
       - name: Clippy
         id: clippy
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         continue-on-error: true
         timeout-minutes: 30
         run: >-
@@ -441,7 +515,7 @@ jobs:
           cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Binary facts
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 'rest'
         run: |
           ext=$("$VPY" -c "import contextual, glob, os; d = os.path.dirname(contextual.__file__); print((glob.glob(os.path.join(d, '*.pyd')) + glob.glob(os.path.join(d, '*.so')) + [contextual.__file__])[0])" 2> /dev/null || true)
           python "$CI_DIR/platform_info.py" --meta "$OUT/meta.json" --platform "${{ matrix.platform }}" \
@@ -449,7 +523,7 @@ jobs:
             --binary "$RENDERERS/deckcraft-cli$EXE" ${ext:+--binary "$ext"}
 
       - name: Stages
-        if: always()
+        if: always() && matrix.shard == 'rest'
         env:
           S_postgres: ${{ steps.pg_linux.outcome }}${{ steps.pg_macos.outcome }}${{ steps.pg_windows.outcome }}
           S_build: ${{ steps.build.outcome }}
@@ -484,14 +558,27 @@ jobs:
           fi
           cd "${TMPM:-$RUNNER_TEMP}"
           if [ -d out ] && [ -n "$ARTIFACT_KEY" ]; then
-            tar czf - out | "$openssl_bin" enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "portability-${{ matrix.platform }}.tgz.enc"
+            tar czf - out | "$openssl_bin" enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$ARTIFACT.tgz.enc"
+            # Give coverage the main shard's manifests without downloading its sample outputs.
+            if [ "$ARTIFACT" != "$SHARD_ARTIFACT" ] && [ -f out/ran.tsv ] && [ -f out/expected.tsv ] && [ -f out/expected-doc.txt ]; then
+              tar czf - out/ran.tsv out/expected.tsv out/expected-doc.txt | \
+                "$openssl_bin" enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$SHARD_ARTIFACT.tgz.enc"
+            fi
           fi
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: portability-${{ matrix.platform }}
-          path: ${{ runner.temp }}/portability-${{ matrix.platform }}.tgz.enc
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/${{ env.ARTIFACT }}.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.shard == 'rest'
+        with:
+          name: ${{ env.SHARD_ARTIFACT }}
+          path: ${{ runner.temp }}/${{ env.SHARD_ARTIFACT }}.tgz.enc
           if-no-files-found: ignore
           retention-days: 1
 
@@ -691,6 +778,110 @@ jobs:
           path: ${{ runner.temp }}/portability-docker-x64.tgz.enc
           if-no-files-found: ignore
           retention-days: 1
+
+  coverage:
+    name: native test coverage
+    needs: native
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: ${{ runner.temp }}/shards
+
+      - name: Every platform ran every test exactly once
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          PLATFORMS: linux-x64 linux-arm64 macos-arm64 windows-x64
+          SHARDS: ingest edge-render worker rest
+        run: |
+          set -eo pipefail
+          if [ -z "$ARTIFACT_KEY" ]; then
+            echo "::error::ARTIFACT_KEY is needed to read the shard manifests"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/shards"
+          status=0
+          for platform in $PLATFORMS; do
+            for shard in $SHARDS; do
+              name="shard-$platform-$shard"
+              file="$name/$name.tgz.enc"
+              members=(out/ran.tsv)
+              if [ "$shard" = rest ]; then members+=(out/expected.tsv out/expected-doc.txt); fi
+              if [ ! -f "$file" ] || ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$file" | \
+                tar xzf - -C "$name" "${members[@]}"; then
+                echo "::error::could not read manifests for $platform/$shard"
+                status=1
+              fi
+            done
+          done
+          # As in build.yml, allow only one complete run and any number of wholly filtered runs.
+          python3 -I - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          from collections import Counter
+          from pathlib import Path
+          import os, sys
+
+          def verify(platform, shards):
+              def manifest(shard, name):
+                  return (Path(f"shard-{platform}-{shard}") / "out" / name).read_text(encoding="utf-8")
+
+              try:
+                  expected = {}
+                  for line in manifest("rest", "expected.tsv").splitlines():
+                      exe, pkg, kind, name = line.split("\t")
+                      key = "exec", exe
+                      if key in expected:
+                          print(f"{platform}: ambiguous executable name {exe}")
+                          return False
+                      expected[key] = f"{pkg} {kind} {name}"
+                  if not expected:
+                      print(f"{platform}: the full test build listed no test executables")
+                      return False
+                  for name in manifest("rest", "expected-doc.txt").split():
+                      expected["doc", name] = f"{name} doc-tests"
+
+                  complete, ran = set(), set()
+                  executed = Counter()
+                  for shard in shards:
+                      rows = manifest(shard, "ran.tsv").splitlines()
+                      if not rows:
+                          print(f"{platform}/{shard}: the manifest listed no test targets")
+                          return False
+                      for line in rows:
+                          kind, name, _, _, passed, failed, ignored, filtered = line.split("\t")
+                          key = kind, name
+                          ran.add(key)
+                          if filtered == "0":
+                              complete.add(key)
+                          if filtered == "0" or passed == "-" or sum(map(int, (passed, failed, ignored))) > 0:
+                              executed[key] += 1
+              except (OSError, ValueError):
+                  print(f"{platform}: missing or invalid test inventories")
+                  return False
+
+              print(f"{platform}: {len(complete & expected.keys())}/{len(expected)} test targets ran in full")
+              problems = (
+                  ("without a complete run", expected.keys() - complete),
+                  ("outside the full test build", ran - expected.keys()),
+                  ("run more than once", {key for key, count in executed.items() if count > 1}),
+              )
+              for reason, keys in problems:
+                  if keys:
+                      print(f"{platform} {reason}: " + ", ".join(sorted(expected.get(key, key[1]) for key in keys)))
+              return not any(keys for _, keys in problems)
+
+          shards = os.environ["SHARDS"].split()
+          platforms = os.environ["PLATFORMS"].split()
+          expected_artifacts = {f"shard-{platform}-{shard}" for platform in platforms for shard in shards}
+          unexpected = sorted(p.name for p in Path().glob("shard-*") if p.name not in expected_artifacts)
+          if unexpected:
+              print("unexpected shard artifacts: " + ", ".join(unexpected))
+          results = [verify(platform, shards) for platform in platforms]
+          sys.exit(0 if all(results) and not unexpected else 1)
+          PY
+          exit "$status"
 
   compare:
     name: compare

@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: ""
+      test_env:
+        description: "Extra environment for the Test step, CONTEXTUAL_NAME=value separated by spaces"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -263,11 +268,18 @@ jobs:
       - name: Test
         id: test
         if: success() || failure()
-        timeout-minutes: 60
+        timeout-minutes: 90
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
+          TEST_ENV: ${{ inputs.test_env }}
         run: |
+          for pair in $TEST_ENV; do
+            case "$pair" in
+              CONTEXTUAL_[A-Z0-9_]*=*) export "$pair"; echo "test env: ${pair%%=*}" ;;
+              *) echo "::error::test_env entry must be CONTEXTUAL_NAME=value"; exit 1 ;;
+            esac
+          done
           status=0
           python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" -- \
             cargo test --workspace --exclude contextual-py --all-features --no-fail-fast || status=1

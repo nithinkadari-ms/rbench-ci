@@ -48,32 +48,50 @@ def main():
     linker = {}
     current_error = None
     runs = []
+    # The test executable or doc-test crate being read, and the last `test result:` line seen
+    # since its Running (or Doc-tests) line. A test that runs its own executable again in a
+    # child process (store, pool, ingest_job, contextual-parse's lib) lets that child print its
+    # own result line first; the executable's own summary is the last one before the next
+    # Running or Doc-tests line or the end of the log. An executable that stops before its own
+    # summary keeps a child's line (some tests filtered out) or none: never a complete run.
     current_run = None
+    last_result = None
+
+    def settle():
+        if last_result is None:
+            return
+        result, passed, failures, ignored, _, filtered = last_result.groups()
+        if current_run is not None:
+            current_run[3:] = [result, passed, failures, ignored, filtered]
+        totals["binaries"] += 1
+        totals["passed"] += int(passed)
+        totals["failed"] += int(failures)
+        totals["ignored"] += int(ignored)
+
     with open(args.log, "r", encoding="utf-8", errors="replace") as log:
         for line in log:
-            line = line.rstrip("\n")
-            if args.manifest:
-                line = ANSI.sub("", line)
-                running = RUNNING.match(line)
-                doc_test = DOC_TEST.match(line)
-                if running or doc_test:
-                    if running:
-                        exe = os.path.basename(running[2].strip('"'))
-                        current_run = ["exec", exe, running[1]]
-                    else:
-                        current_run = ["doc", doc_test[1], "doc-tests"]
-                    current_run.extend(["-"] * 5)
-                    runs.append(current_run)
-            found = RESULT.search(line)
+            line = ANSI.sub("", line.rstrip("\n"))
+            running = RUNNING.match(line)
+            doc_test = DOC_TEST.match(line)
+            if running or doc_test:
+                settle()
+                last_result = None
+                if running:
+                    exe = os.path.basename(running[2].strip('"'))
+                    current_run = ["exec", exe, running[1]]
+                else:
+                    current_run = ["doc", doc_test[1], "doc-tests"]
+                current_run.extend(["-"] * 5)
+                runs.append(current_run)
+            found = RESULT.match(line)
             if found:
-                if current_run is not None and found.start() == 0:
-                    result, passed, failures, ignored, _, filtered = found.groups()
-                    current_run[3:] = [result, passed, failures, ignored, filtered]
-                    current_run = None
-                totals["binaries"] += 1
-                totals["passed"] += int(found.group(2))
-                totals["failed"] += int(found.group(3))
-                totals["ignored"] += int(found.group(4))
+                if current_run is None:
+                    # A result line outside any executable's section stands alone.
+                    last_result = found
+                    settle()
+                    last_result = None
+                else:
+                    last_result = found
                 continue
             found = FAILED.match(line)
             if found:
@@ -94,6 +112,7 @@ def main():
             if found and current_error is not None:
                 errors[-1] = current_error + "  --> " + found.group(1)
                 current_error = None
+    settle()
     if args.manifest:
         with open(args.manifest, "w", encoding="utf-8") as manifest:
             manifest.writelines("\t".join(run) + "\n" for run in runs)

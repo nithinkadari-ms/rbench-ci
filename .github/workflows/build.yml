@@ -421,27 +421,31 @@ jobs:
           out="$RUNNER_TEMP/shard-$SHARD"
           mkdir -p "$out"
           if [ -f "$out/test.log" ]; then
-            # Each test executable and doc-test crate run, with its result line (binaries run
-            # one after another, so results come in the order of the Running lines).
+            # Each test executable and doc-test crate run, with its own result line: the last
+            # `test result:` line before the next Running or Doc-tests line or the end of the
+            # log. A test that runs its own executable again in a child process (store, pool,
+            # ingest_job, contextual-parse's lib) lets that child print its result line first;
+            # an executable that stops before its own summary keeps the child's line (some tests
+            # filtered out) or none, so it never counts as a complete run.
             python3 -I - "$out/test.log" > "$out/ran.tsv" <<'PY'
-          import collections, os, re, sys
+          import os, re, sys
           ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-          rows, pending = [], collections.deque()
+          rows, current = [], None
           for raw in open(sys.argv[1], errors="replace"):
               line = ansi.sub("", raw).rstrip("\r\n")
               m = re.match(r"^\s+Running (.+) \((.+)\)$", line)
               if m:
-                  rows.append(["exec", os.path.basename(m.group(2)), m.group(1), "-", "-", "-", "-", "-"])
-                  pending.append(rows[-1])
+                  current = ["exec", os.path.basename(m.group(2)), m.group(1), "-", "-", "-", "-", "-"]
+                  rows.append(current)
                   continue
               m = re.match(r"^\s+Doc-tests (\S+)$", line)
               if m:
-                  rows.append(["doc", m.group(1), "doc-tests", "-", "-", "-", "-", "-"])
-                  pending.append(rows[-1])
+                  current = ["doc", m.group(1), "doc-tests", "-", "-", "-", "-", "-"]
+                  rows.append(current)
                   continue
               m = re.match(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out", line)
-              if m and pending:
-                  pending.popleft()[3:8] = list(m.groups())
+              if m and current is not None:
+                  current[3:8] = list(m.groups())
           for r in rows:
               print("\t".join(r))
           PY
@@ -1053,6 +1057,7 @@ jobs:
           incomplete = sorted(k for k in want if not any(complete(r) for r in ran.get(k, [])))
           extra = sorted(set(ran) - want)
           twice = sorted(k for k, v in ran.items() if sum(executed(r) for r in v) > 1)
+          failing = sorted(k for k, v in ran.items() if any(r[1] == "FAILED" for r in v))
           print("### Test coverage\n")
           print("| test binary | shard | result | passed | failed | ignored | other runs (all filtered out) |")
           print("|---|---|---|---|---|---|---|")
@@ -1066,7 +1071,7 @@ jobs:
               total += int(passed) if passed.isdigit() else 0
           print(f"\n{len(expected)} test binaries and {len(expected_doc)} doc-test crates in the full test build; {total} tests passed")
           bad = False
-          for what, keys in (("without a complete run", incomplete), ("run but not in the full test build", extra), ("with tests run in more than one shard", twice)):
+          for what, keys in (("without a complete run", incomplete), ("run but not in the full test build", extra), ("with tests run in more than one shard", twice), ("with a failed run", failing)):
               if keys:
                   bad = True
                   print(f"\n**coverage: {what}:** " + ", ".join(label(k) for k in keys))

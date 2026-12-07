@@ -352,7 +352,7 @@ jobs:
                   for name in manifest("rest", "expected-doc.txt").split():
                       expected["doc", name] = f"{name} doc-tests"
 
-                  complete, ran = set(), set()
+                  complete, ran, failing = set(), set(), set()
                   executed = Counter()
                   for shard in shards:
                       rows = manifest(shard, "ran.tsv").splitlines()
@@ -360,9 +360,11 @@ jobs:
                           print(f"{platform}/{shard}: the manifest listed no test targets")
                           return False
                       for line in rows:
-                          kind, name, _, _, passed, failed, ignored, filtered = line.split("\t")
+                          kind, name, _, result, passed, failed, ignored, filtered = line.split("\t")
                           key = kind, name
                           ran.add(key)
+                          if result == "FAILED":
+                              failing.add(key)
                           if filtered == "0":
                               complete.add(key)
                           if filtered == "0" or passed == "-" or sum(map(int, (passed, failed, ignored))) > 0:
@@ -376,6 +378,7 @@ jobs:
                   ("without a complete run", expected.keys() - complete),
                   ("outside the full test build", ran - expected.keys()),
                   ("run more than once", {key for key, count in executed.items() if count > 1}),
+                  ("with a failed run", failing),
               )
               for reason, keys in problems:
                   if keys:

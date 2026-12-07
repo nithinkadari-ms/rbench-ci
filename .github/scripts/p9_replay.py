@@ -29,6 +29,9 @@ WORK = Path(os.environ["RUNNER_TEMP"]) / "p9-work"
 OUT = Path(os.environ["RUNNER_TEMP"]) / "p9-results"
 LOGS = OUT / "logs"
 EXE = ".exe" if os.name == "nt" else ""
+# Before each build of a checkout into the shared CARGO_TARGET_DIR (see build_tree).
+sys.path.insert(0, str(REPLAY))
+from harness import build_tree  # noqa: E402
 CHECKPOINT = "b21228ab889fc339c644677e5551a3b3a519f69a"
 INTERIM = "7075c577556544d7ad678e7f444d9cbd67745b71"
 # Lines of the tools' output that carry counts and statuses only.
@@ -86,6 +89,7 @@ def example(repo, crate, fixture, name):
     with path.open("xb") as file:
         file.write(fixture.read_bytes())
     try:
+        build_tree(repo)
         run(f"build-{name}-{repo.name}", "cargo", "build", "--locked", "-p", crate, "--example",
             name, cwd=repo)
     finally:
@@ -101,6 +105,7 @@ def bindings(repo):
     if work.exists():
         shutil.rmtree(work)
     wheels = work / "wheels"
+    build_tree(repo)
     run(f"build-worker-{repo.name}", "cargo", "build", "--locked", "-p", "contextual-worker",
         "--bin", "contextual-worker", cwd=repo)
     work.mkdir(parents=True)

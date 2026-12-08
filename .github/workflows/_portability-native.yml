@@ -282,7 +282,7 @@ jobs:
           rm -f pw
           cp server.crt server.key ca.crt data/
           printf 'hostssl all certuser all cert\nhostssl all all all scram-sha-256\n' > data/pg_hba.conf
-          printf "port = 5433\nlisten_addresses = 'localhost'\nssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\nssl_ca_file = 'ca.crt'\n" >> data/postgresql.conf
+          printf "port = 5433\nlisten_addresses = '*'\nssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\nssl_ca_file = 'ca.crt'\n" >> data/postgresql.conf
           "$pgbin/pg_ctl" -D "$dir/data" -l "$OUT/logs/pg-tls.log" -w start > /dev/null
           PGPASSWORD=contextual "$pgbin/psql" "postgresql://contextual@localhost:5433/postgres?sslmode=require" \
             -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE contextual_test ENCODING 'UTF8' TEMPLATE template0" \

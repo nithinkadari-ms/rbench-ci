@@ -63,6 +63,10 @@ def build(name, package, commit, dest, work, patch):
     if "1.1.5" in lock_versions(lock, "rustix"):
         subprocess.run(["cargo", "update", "--quiet", "--manifest-path", manifest, "-p", "rustix@1.1.5",
                         "--precise", "1.1.6"], check=True)
+    # RUSTSEC-2026-0650 (serde_json before 1.0.157); same dependencies, patch release.
+    if any(tuple(int(x) for x in v.split(".")) < (1, 0, 157) for v in lock_versions(lock, "serde_json")):
+        subprocess.run(["cargo", "update", "--quiet", "--manifest-path", manifest, "-p", "serde_json",
+                        "--precise", "1.0.157"], check=True)
         with open(lock_path, "r", encoding="utf-8") as handle:
             lock = handle.read()
     versions = f"zip {','.join(lock_versions(lock, 'zip'))}; rustix {','.join(lock_versions(lock, 'rustix')) or '-'}"

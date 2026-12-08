@@ -431,7 +431,7 @@ jobs:
         if: (success() || failure()) && matrix.shard == 'prepare'
         with:
           path: ${{ runner.temp }}/renderers
-          key: renderers-${{ inputs.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-v1
+          key: renderers-${{ inputs.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-serde157-v2
 
       - name: Build renderers
         id: renderers
@@ -448,7 +448,7 @@ jobs:
         if: (success() || failure()) && matrix.shard == 'prepare' && steps.renderers.outcome == 'success' && steps.renderers_cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/renderers
-          key: renderers-${{ inputs.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-v1
+          key: renderers-${{ inputs.platform }}-wordcraft-079f478-deckcraft-7cc73ab-zip9-serde157-v2
 
       - name: Corpus
         id: corpus

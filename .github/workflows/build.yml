@@ -480,7 +480,7 @@ jobs:
         if: success() || failure()
         with:
           path: ${{ runner.temp }}/renderers
-          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
 
       - &renderers-build
         name: Build renderers
@@ -511,7 +511,11 @@ jobs:
             if grep -A1 '^name = "rustix"$' "$src/Cargo.lock" | grep -qx 'version = "1.1.5"'; then
               cargo update --quiet --manifest-path "$src/Cargo.toml" -p rustix@1.1.5 --precise 1.1.6
             fi
-            grep -A1 -E '^name = "(zip|rustix)"$' "$src/Cargo.lock" | grep -v '^--$' | paste - - | tee -a "$GITHUB_STEP_SUMMARY"
+            # RUSTSEC-2026-0650 (serde_json before 1.0.157); same dependencies, patch release.
+            if grep -A1 '^name = "serde_json"$' "$src/Cargo.lock" | grep -qE '^version = "1\.0\.(1[0-4][0-9]|15[0-6]|[0-9]{1,2})"$'; then
+              cargo update --quiet --manifest-path "$src/Cargo.toml" -p serde_json --precise 1.0.157
+            fi
+            grep -A1 -E '^name = "(zip|rustix|serde_json)"$' "$src/Cargo.lock" | grep -v '^--$' | paste - - | tee -a "$GITHUB_STEP_SUMMARY"
             if [ ! -x "$dest/$package" ]; then
               cargo build --release --locked -p "$package" --manifest-path "$src/Cargo.toml" --target-dir "$RUNNER_TEMP/target-$name"
               cp "$RUNNER_TEMP/target-$name/release/$package" "$dest/$package"
@@ -526,7 +530,7 @@ jobs:
         if: (success() || failure()) && steps.renderers.outputs.built == '1' && steps.renderers-cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/renderers
-          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
 
       - name: Renderers work without network
         if: success() || failure()

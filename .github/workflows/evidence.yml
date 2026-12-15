@@ -66,6 +66,11 @@ on:
         required: false
         default: ""
         type: string
+      engine_env:
+        description: "Engine settings for this run, CONTEXTUAL__SECTION__KEY=value separated by spaces (e.g. switches under measurement)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -346,7 +351,14 @@ jobs:
           AGENT_TIMEOUT: "600"
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           LOCAL_PROVIDERS: ${{ steps.providers.outputs.mode == 'local' && '1' || '' }}
+          ENGINE_ENV: ${{ inputs.engine_env }}
         run: |
+          for pair in $ENGINE_ENV; do
+            case "$pair" in
+              CONTEXTUAL__[A-Z0-9_]*=*) export "$pair"; echo "engine setting: $pair" ;;
+              *) echo "::error::engine_env entries must be CONTEXTUAL__SECTION__KEY=value"; exit 1 ;;
+            esac
+          done
           . "$RUNNER_TEMP/venv/bin/activate"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
           if [ -z "$AGENT_API_KEY" ]; then echo "AGENT_API_KEY is needed"; exit 1; fi

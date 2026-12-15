@@ -260,7 +260,7 @@ jobs:
         id: renderers
         with:
           path: ${{ runner.temp }}/renderers
-          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-v3
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
       - name: Environment
         run: |
           set -e
@@ -288,7 +288,7 @@ jobs:
               echo "pptx_renderer = \"$RUNNER_TEMP/renderers/deckcraft-cli\""
             fi
           } > "$cfg"
-          if [ -x "$RUNNER_TEMP/renderers/wordcraft-cli" ]; then echo "renderers: cached"; else echo "renderers: not cached (Word/PowerPoint page images unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          if [ -x "$RUNNER_TEMP/renderers/wordcraft-cli" ] && [ -x "$RUNNER_TEMP/renderers/deckcraft-cli" ]; then echo "renderers: cached"; else echo "::error::renderers not cached: run build.yml on rbench-ci main first (it saves the renderer cache); a benchmark without Word/PowerPoint page images is not comparable"; exit 1; fi
           nproc; free -g | head -2
       - uses: actions/cache/restore@v4
         id: local-models

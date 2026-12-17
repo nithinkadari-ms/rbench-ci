@@ -1,0 +1,177 @@
+name: probe
+
+# Standalone probe projects of the source repository (its DESIGN_TEXTCODE.md section 11). A probe
+# folder holds a Cargo project that is not a workspace member and a run.py that accepts
+# --bin-dir DIR --out DIR --work DIR --build-seconds N and writes plain numbers to --out (no file
+# contents). The build is offline after a fetch, so it proves no build-time download.
+#
+# probe1: build and run on ubuntu-24.04 x64, ubuntu-24.04-arm, windows-2022 (MSVC) and macos-14;
+#         on Linux x64 also the cargo-deny licence check and the notices generator over the probe.
+# probe2: one Linux x64 runner; the run gets a 4 GiB address-space limit (ulimit -v 4194304),
+#         10 minutes, and RUST_MIN_STACK / PROBE_STACK_BYTES of 2 MiB for its worker threads.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit of the source repository"
+        required: true
+        type: string
+      path:
+        description: "Probe folder in the source repository, e.g. probes/probe1"
+        required: true
+        type: string
+      job:
+        description: "probe1 (four targets) or probe2 (Linux x64, memory and stack limits)"
+        required: true
+        type: choice
+        options:
+          - probe1
+          - probe2
+        default: probe1
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: probe-${{ inputs.job }}-${{ inputs.ref }}-${{ inputs.path }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  probe1:
+    if: inputs.job == 'probe1'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install && rustc --version
+
+      - name: Lockfile and fetch
+        working-directory: ${{ inputs.path }}
+        run: cargo generate-lockfile && cargo fetch --locked
+
+      - name: Offline release build
+        working-directory: ${{ inputs.path }}
+        run: |
+          start=$(date +%s)
+          cargo build --release --locked --offline
+          echo "BUILD_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+
+      - name: Run
+        run: |
+          python -I "${{ inputs.path }}/run.py" --bin-dir "${{ inputs.path }}/target/release" \
+            --out "$RUNNER_TEMP/results" --work "$RUNNER_TEMP/work" --build-seconds "$BUILD_SECONDS"
+
+      - uses: taiki-e/install-action@v2
+        if: matrix.os == 'ubuntu-24.04' && (success() || failure())
+        with:
+          tool: cargo-deny@0.22.1
+
+      - name: Licences and notices of the probe's crates
+        if: matrix.os == 'ubuntu-24.04' && (success() || failure())
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          status=0
+          if cargo deny --manifest-path "${{ inputs.path }}/Cargo.toml" check --config deny.toml licenses 2> "$RUNNER_TEMP/deny.txt"; then
+            printf 'kind=licences\tresult=ok\n' >> "$RUNNER_TEMP/results/results.tsv"
+          else
+            status=1
+            printf 'kind=licences\tresult=failed\n' >> "$RUNNER_TEMP/results/results.tsv"
+            grep -E "^(error|warning)|license = " "$RUNNER_TEMP/deny.txt" | head -60
+          fi
+          if python -I scripts/gen_notices.py --out "$RUNNER_TEMP/notices.txt" \
+              --cargo-package "${{ inputs.path }}/Cargo.toml" code-grammar-probe > "$RUNNER_TEMP/notices.log" 2>&1; then
+            crates=$(grep -oE '[0-9]+ crates' "$RUNNER_TEMP/notices.log" | grep -oE '[0-9]+')
+            printf 'kind=notices\tresult=ok\tcrates=%s\n' "$crates" >> "$RUNNER_TEMP/results/results.tsv"
+          else
+            status=1
+            printf 'kind=notices\tresult=failed\n' >> "$RUNNER_TEMP/results/results.tsv"
+            grep -E "^error" "$RUNNER_TEMP/notices.log" | head -60
+          fi
+          tail -n 3 "$RUNNER_TEMP/results/results.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: probe1-${{ matrix.os }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 14
+
+  probe2:
+    if: inputs.job == 'probe2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+
+      - name: Lockfile and fetch
+        working-directory: ${{ inputs.path }}
+        run: cargo generate-lockfile && cargo fetch --locked
+
+      - name: Offline release build
+        working-directory: ${{ inputs.path }}
+        run: |
+          start=$(date +%s)
+          cargo build --release --locked --offline
+          echo "BUILD_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+
+      - name: Run (4 GiB address space, 2 MiB thread stacks, 10 minutes)
+        timeout-minutes: 10
+        env:
+          RUST_MIN_STACK: "2097152"
+          PROBE_STACK_BYTES: "2097152"
+        run: |
+          ulimit -v 4194304
+          python -I "${{ inputs.path }}/run.py" --bin-dir "${{ inputs.path }}/target/release" \
+            --out "$RUNNER_TEMP/results" --work "$RUNNER_TEMP/work" --build-seconds "$BUILD_SECONDS"
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: probe2
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 14

@@ -102,7 +102,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/results"
           status=0
-          if cargo deny --manifest-path "${{ inputs.path }}/Cargo.toml" check --config deny.toml licenses 2> "$RUNNER_TEMP/deny.txt"; then
+          cp deny.toml "${{ inputs.path }}/deny.toml"
+          if (cd "${{ inputs.path }}" && cargo deny check licenses) 2> "$RUNNER_TEMP/deny.txt"; then
             printf 'kind=licences\tresult=ok\n' >> "$RUNNER_TEMP/results/results.tsv"
           else
             status=1

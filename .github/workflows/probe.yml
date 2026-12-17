@@ -5,8 +5,9 @@ name: probe
 # --bin-dir DIR --out DIR --work DIR --build-seconds N and writes plain numbers to --out (no file
 # contents). The build is offline after a fetch, so it proves no build-time download.
 #
-# probe1: build and run on ubuntu-24.04 x64, ubuntu-24.04-arm, windows-2022 (MSVC) and macos-14;
-#         on Linux x64 also the cargo-deny licence check and the notices generator over the probe.
+# probe1: build and run on ubuntu-24.04 x64, ubuntu-24.04-arm, windows-2022 (MSVC) and macos-15
+#         (macos-14 is no longer offered); on Linux x64 also the cargo-deny licence check and
+#         the notices generator over the probe.
 # probe2: one Linux x64 runner; the run gets a 4 GiB address-space limit (ulimit -v 4194304),
 #         10 minutes, and RUST_MIN_STACK / PROBE_STACK_BYTES of 2 MiB for its worker threads.
 
@@ -48,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-14]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -106,7 +107,7 @@ jobs:
           else
             status=1
             printf 'kind=licences\tresult=failed\n' >> "$RUNNER_TEMP/results/results.tsv"
-            grep -E "^(error|warning)|license = " "$RUNNER_TEMP/deny.txt" | head -60
+            grep -vE "^\s*$" "$RUNNER_TEMP/deny.txt" | tail -n 60
           fi
           if python -I scripts/gen_notices.py --out "$RUNNER_TEMP/notices.txt" \
               --cargo-package "${{ inputs.path }}/Cargo.toml" code-grammar-probe > "$RUNNER_TEMP/notices.log" 2>&1; then

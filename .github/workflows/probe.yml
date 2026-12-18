@@ -8,6 +8,10 @@ name: probe
 # probe1: build and run on ubuntu-24.04 x64, ubuntu-24.04-arm, windows-2022 (MSVC) and macos-15
 #         (macos-14 is no longer offered); on Linux x64 also the cargo-deny licence check and
 #         the notices generator over the probe.
+# nodefault: one Linux x64 runner; contextual-textcode checked and its library tests run without
+#         default features, contextual-tools checked without --all-features.
+# lock: `cargo fetch` without --locked, so only missing Cargo.lock entries are added and every
+#         existing pin is kept; the diff stat goes to the log and Cargo.lock is uploaded.
 # probe2: one Linux x64 runner; the run gets a 4 GiB address-space limit (ulimit -v 4194304),
 #         10 minutes, and RUST_MIN_STACK / PROBE_STACK_BYTES of 2 MiB for its worker threads.
 
@@ -23,12 +27,14 @@ on:
         required: true
         type: string
       job:
-        description: "probe1 (four targets) or probe2 (Linux x64, memory and stack limits)"
+        description: "probe1 (four targets), probe2 (Linux x64, memory and stack limits), nodefault (contextual-textcode without default features; path unused) or lock (Cargo.lock with the missing entries added; path unused)"
         required: true
         type: choice
         options:
           - probe1
           - probe2
+          - nodefault
+          - lock
         default: probe1
 
 permissions:
@@ -176,4 +182,62 @@ jobs:
           name: probe2
           path: ${{ runner.temp }}/results
           if-no-files-found: ignore
+          retention-days: 14
+
+  nodefault:
+    if: inputs.job == 'nodefault'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: probe-nodefault
+          cache-on-failure: false
+
+      - name: contextual-textcode without default features
+        if: success() || failure()
+        run: cargo check -p contextual-textcode --no-default-features --all-targets
+
+      - name: contextual-tools without --all-features
+        if: success() || failure()
+        run: cargo check -p contextual-tools --all-targets
+
+      - name: contextual-textcode library tests without default features
+        if: success() || failure()
+        run: cargo test -p contextual-textcode --no-default-features --lib
+
+  lock:
+    if: inputs.job == 'lock'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+
+      - name: Fetch without --locked (adds only the missing entries)
+        run: |
+          cargo fetch
+          git diff --stat Cargo.lock | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
           retention-days: 14

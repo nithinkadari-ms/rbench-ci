@@ -155,6 +155,21 @@ jobs:
           # rest builds the full test suite, so its cache can serve every shard.
           save-if: ${{ matrix.shard == 'rest' }}
 
+      # Some runners (seen on ubuntu-24.04-arm) are left with a partially installed toolchain,
+      # and the first cargo call then fails with "detected conflict: 'bin/cargo-clippy'". Prove
+      # every component the tests use runs; if not, remove the toolchain and install it again.
+      - name: Toolchain check
+        run: |
+          if ! { cargo --version && cargo clippy --version && rustfmt --version; } > /dev/null 2>&1; then
+            toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
+            echo "::warning::toolchain $toolchain is incomplete; reinstalling it"
+            rustup toolchain uninstall "$toolchain" || true
+            rustup toolchain install
+          fi
+          cargo --version
+          cargo clippy --version
+          rustfmt --version
+
       - name: Drop half-built build-script outputs
         run: python "$CI_DIR/clean_stale_build.py" target
 

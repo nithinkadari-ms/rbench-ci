@@ -16,7 +16,8 @@ name: probe
 #         10 minutes, and RUST_MIN_STACK / PROBE_STACK_BYTES of 2 MiB for its worker threads.
 # slides0: one Linux x64 runner (DESIGN_SLIDE_VLM_V2 step 0); the pinned wordcraft/deckcraft
 #         renderers are built and cached exactly as build.yml does, and run.py gets the deckcraft
-#         binary in CONTEXTUAL_PPTX_RENDERER.
+#         binary in CONTEXTUAL_PPTX_RENDERER; then contextual-worker's slide_export tests run
+#         against it.
 
 on:
   workflow_dispatch:
@@ -284,6 +285,13 @@ jobs:
             { echo '```'; cat "$RUNNER_TEMP/results/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $status
+
+      - name: Slide-reading export tests on the renderer
+        if: success() || failure()
+        env:
+          CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+          CONTEXTUAL_REQUIRE_RENDERERS: "1"
+        run: cargo test -p contextual-worker --test slide_export
 
       - uses: actions/upload-artifact@v4
         if: success() || failure()

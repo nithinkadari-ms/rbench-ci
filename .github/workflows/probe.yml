@@ -14,6 +14,9 @@ name: probe
 #         existing pin is kept; the diff stat goes to the log and Cargo.lock is uploaded.
 # probe2: one Linux x64 runner; the run gets a 4 GiB address-space limit (ulimit -v 4194304),
 #         10 minutes, and RUST_MIN_STACK / PROBE_STACK_BYTES of 2 MiB for its worker threads.
+# slides0: one Linux x64 runner (DESIGN_SLIDE_VLM_V2 step 0); the pinned wordcraft/deckcraft
+#         renderers are built and cached exactly as build.yml does, and run.py gets the deckcraft
+#         binary in CONTEXTUAL_PPTX_RENDERER.
 
 on:
   workflow_dispatch:
@@ -27,12 +30,13 @@ on:
         required: true
         type: string
       job:
-        description: "probe1 (four targets), probe2 (Linux x64, memory and stack limits), nodefault (contextual-textcode without default features; path unused) or lock (Cargo.lock with the missing entries added; path unused)"
+        description: "probe1 (four targets), probe2 (Linux x64, memory and stack limits), slides0 (Linux x64 with the pinned renderers), nodefault (contextual-textcode without default features; path unused) or lock (Cargo.lock with the missing entries added; path unused)"
         required: true
         type: choice
         options:
           - probe1
           - probe2
+          - slides0
           - nodefault
           - lock
         default: probe1
@@ -180,6 +184,111 @@ jobs:
         if: success() || failure()
         with:
           name: probe2
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 14
+
+  slides0:
+    if: inputs.job == 'slides0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+
+      - uses: actions/cache/restore@v4
+        id: renderers-cache
+        if: success() || failure()
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
+
+      - name: Build renderers
+        id: renderers
+        if: success() || failure()
+        run: |
+          set -e
+          dest="$RUNNER_TEMP/renderers"
+          mkdir -p "$dest"
+          for spec in wordcraft:wordcraft-cli:079f478bd85df7bcc567e3bafa7d7219096f9c3c deckcraft:deckcraft-cli:7cc73ab1895ed2e30c8afbcada20c70b9ea0a440; do
+            name="${spec%%:*}"; rest="${spec#*:}"; package="${rest%%:*}"; commit="${rest#*:}"
+            src="$RUNNER_TEMP/src-$name"
+            git init --quiet "$src"
+            git -C "$src" fetch --quiet --depth 1 "https://github.com/storytold/$name.git" "$commit"
+            git -C "$src" checkout --quiet FETCH_HEAD
+            test "$(git -C "$src" rev-parse HEAD)" = "$commit"
+            sed -i 's/^zip = { version = "3",/zip = { version = "9",/' "$src/Cargo.toml"
+            grep -q '^zip = { version = "9",' "$src/Cargo.toml"
+            python3 "$GITHUB_WORKSPACE/scripts/patch_renderers_zip9.py" "$name" "$src"
+            old_zip=$(grep -A1 '^name = "zip"$' "$src/Cargo.lock" | sed -n 's/^version = "\(3\.[^"]*\)"$/\1/p' | head -1)
+            if [ -n "$old_zip" ]; then
+              cargo update --quiet --manifest-path "$src/Cargo.toml" -p "zip@$old_zip" --precise 9.1.0
+            fi
+            if grep -A1 '^name = "zip"$' "$src/Cargo.lock" | grep -q '^version = "[0-8]\.'; then
+              echo "an old zip version is still in $name" >&2
+              exit 1
+            fi
+            if grep -A1 '^name = "rustix"$' "$src/Cargo.lock" | grep -qx 'version = "1.1.5"'; then
+              cargo update --quiet --manifest-path "$src/Cargo.toml" -p rustix@1.1.5 --precise 1.1.6
+            fi
+            # RUSTSEC-2026-0650 (serde_json before 1.0.157); same dependencies, patch release.
+            if grep -A1 '^name = "serde_json"$' "$src/Cargo.lock" | grep -qE '^version = "1\.0\.(1[0-4][0-9]|15[0-6]|[0-9]{1,2})"$'; then
+              cargo update --quiet --manifest-path "$src/Cargo.toml" -p serde_json --precise 1.0.157
+            fi
+            grep -A1 -E '^name = "(zip|rustix|serde_json)"$' "$src/Cargo.lock" | grep -v '^--$' | paste - - | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ ! -x "$dest/$package" ]; then
+              cargo build --release --locked -p "$package" --manifest-path "$src/Cargo.toml" --target-dir "$RUNNER_TEMP/target-$name"
+              cp "$RUNNER_TEMP/target-$name/release/$package" "$dest/$package"
+              strip "$dest/$package" || true
+            fi
+            echo "$package $(stat -c %s "$dest/$package") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "built=1" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/save@v4
+        if: (success() || failure()) && steps.renderers.outputs.built == '1' && steps.renderers-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
+
+      - name: Lockfile and fetch
+        working-directory: ${{ inputs.path }}
+        run: cargo generate-lockfile && cargo fetch --locked
+
+      - name: Offline release build
+        working-directory: ${{ inputs.path }}
+        run: |
+          start=$(date +%s)
+          cargo build --release --locked --offline
+          echo "BUILD_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+
+      - name: Run
+        env:
+          CONTEXTUAL_PPTX_RENDERER: ${{ runner.temp }}/renderers/deckcraft-cli
+        run: |
+          status=0
+          python -I "${{ inputs.path }}/run.py" --bin-dir "${{ inputs.path }}/target/release" \
+            --out "$RUNNER_TEMP/results" --work "$RUNNER_TEMP/work" --build-seconds "$BUILD_SECONDS" || status=$?
+          if [ -f "$RUNNER_TEMP/results/results.txt" ]; then
+            { echo '```'; cat "$RUNNER_TEMP/results/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: slides0
           path: ${{ runner.temp }}/results
           if-no-files-found: ignore
           retention-days: 14

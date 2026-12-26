@@ -78,7 +78,6 @@ static json search(Xapian::Database& db, const json& request, Clock::time_point 
 }
 
 static int serve(const std::vector<std::string>& paths) {
-    auto initial = open_readers(paths);
     std::mutex output_mutex;
     const auto send = [&](const json& out) {
         std::lock_guard guard(output_mutex);
@@ -147,7 +146,6 @@ static int serve(const std::vector<std::string>& paths) {
 
     std::thread writer;
     send({{"ready", true}});
-    initial.close();
     for (std::string line; std::getline(std::cin, line);) {
         auto request = json::parse(line);
         const auto op = request.at("op").get<std::string>();

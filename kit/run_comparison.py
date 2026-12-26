@@ -60,15 +60,22 @@ def write_json(path, value):
 def measure_process(args, *, env=None, timeout=1800):
     start = time.perf_counter()
     # GNU time collects the peak even if the command exits before /proc can be sampled.
-    process = subprocess.run(['/usr/bin/time', '-f', 'INDEX_PEAK_KIB=%M', *map(str, args)],
-                             stderr=subprocess.PIPE, text=True, env=env, timeout=timeout)
+    command = ['/usr/bin/time', '-f', 'INDEX_PEAK_KIB=%M', *map(str, args)]
+    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True) as process:
+        try:
+            _, error_log = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise
     peak = None
-    for line in process.stderr.splitlines():
+    for line in error_log.splitlines():
         if line.startswith('INDEX_PEAK_KIB='):
             peak = int(line.split('=', 1)[1]) / 1024
         else:
             print(line, file=sys.stderr)
-    process.check_returncode()
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
     return time.perf_counter() - start, peak
 
 
@@ -459,12 +466,15 @@ def crash(engine_name, binary, idx, data, scratch, qs, result, marker, expected)
 def shards(engine_name, binary, scratch, result):
     paths = [scratch / name for name in ('shard-one', 'shard-two', 'monolith')]
     groups = []
-    for shard in range(2):
+    offset = 0
+    for shard, count in enumerate((80, 40)):
         rows = []
-        for i in range(60):
-            token = 'alpha' if i < (54 if shard == 0 else 6) else 'beta'
-            rows.append(dict(id=shard * 60 + i, file=shard * 60 + i, base=i % 2, text=f'{token} filler'))
+        for i in range(count):
+            token = 'alpha' if i < (72 if shard == 0 else 4) else 'beta'
+            text = ' '.join([token, *(['filler'] * (1 + 4 * shard + i % 3))])
+            rows.append(dict(id=offset + i, file=offset + i, base=i % 2, text=text))
         groups.append(rows)
+        offset += count
     for path, rows in zip(paths, [*groups, groups[0] + groups[1]], strict=True):
         corpus = path.with_suffix('.jsonl')
         corpus.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='ascii')
@@ -474,19 +484,26 @@ def shards(engine_name, binary, scratch, result):
         response = engine.call('query', text='alpha beta', bases=bases, scores=True, **{'global': global_scoring})
         return dict(zip(response['ids'], response['scores'], strict=True))
 
-    with Engine(binary, paths[2]) as single, Engine(binary, *paths[:2]) as joined:
-        use_global = engine_name == 'bleve'
-        a, b = scores(single, []), scores(joined, [], use_global)
-        filtered_a, filtered_b = scores(single, [0]), scores(joined, [0], use_global)
-        if len(a) != 120 or set(a) != set(b) or len(filtered_a) != 60 or set(filtered_a) != set(filtered_b):
-            raise RuntimeError('shard probe unexpectedly lost or added passages')
-        result['shard_scores'] = {'single_equals_shards': all(math.isclose(a[i], b[i], abs_tol=1e-7) for i in a),
-                                  'max_abs_delta': max(abs(a[i] - b[i]) for i in a)}
-        if use_global:
-            local = scores(joined, [])
-            result['shard_scores']['default_alias_max_abs_delta'] = max(abs(a[i] - local[i]) for i in a)
-        result['filter_scores'] = {'single_unchanged': all(math.isclose(a[i], s, abs_tol=1e-7) for i, s in filtered_a.items()),
-                                   'shards_unchanged': all(math.isclose(b[i], s, abs_tol=1e-7) for i, s in filtered_b.items())}
+    def compare():
+        with Engine(binary, paths[2]) as single, Engine(binary, *paths[:2]) as joined:
+            use_global = engine_name == 'bleve'
+            a, b = scores(single, []), scores(joined, [], use_global)
+            filtered_a, filtered_b = scores(single, [0]), scores(joined, [0], use_global)
+            if len(a) != 120 or set(a) != set(b) or len(filtered_a) != 60 or set(filtered_a) != set(filtered_b):
+                raise RuntimeError('shard probe unexpectedly lost or added passages')
+            score_check = {'single_equals_shards': all(math.isclose(a[i], b[i], abs_tol=1e-7) for i in a),
+                           'max_abs_delta': max(abs(a[i] - b[i]) for i in a)}
+            if use_global:
+                local = scores(joined, [])
+                score_check['default_alias_max_abs_delta'] = max(abs(a[i] - local[i]) for i in a)
+            filter_check = {'single_unchanged': all(math.isclose(a[i], s, abs_tol=1e-7) for i, s in filtered_a.items()),
+                            'shards_unchanged': all(math.isclose(b[i], s, abs_tol=1e-7) for i, s in filtered_b.items())}
+            return score_check, filter_check
+
+    score_check, filter_check = compare()
+    result['shard_scores'], result['filter_scores'] = score_check, filter_check
+    if score_check['single_equals_shards'] != (engine_name == 'xapian') or not all(filter_check.values()):
+        score_check['repeat'], filter_check['repeat'] = compare()
 
 
 def run(args, result, save):

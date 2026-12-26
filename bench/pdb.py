@@ -187,12 +187,15 @@ def vectors():
                 for i, q in enumerate(Q):
                     s = time.perf_counter(); r = c.execute(text, (Vector(q),)).fetchall()
                     if p: ms.append((time.perf_counter() - s) * 1000); hit += len({x[0] for x in r} & (TB[i] if based else set(T[i].tolist()))); got += len(r)
-            plan = [x[0].strip() for x in c.execute("EXPLAIN " + text, (Vector(Q[0]),)).fetchall()][:4]; emit("vec_search", {"kind": name, "one_base": based, "recall150": round(hit / 15000, 4), "rows": got / 100, "p50": pct(ms, .5), "p95": pct(ms, .95), "plan": plan, "backend_private_mb": mem()["private_mb"]}); c.close()
+            plan = [x[0].strip()[:60] for x in c.execute("EXPLAIN " + text, (Vector(Q[0]),)).fetchall()][:6]; emit("vec_search", {"kind": name, "one_base": based, "recall150": round(hit / 15000, 4), "rows": got / 100, "p50": pct(ms, .5), "p95": pct(ms, .95), "plan": plan, "all_processes": mem()}); c.close()
     full = "SELECT id FROM vecs WHERE ORDER BY v <=> %s LIMIT 150"
     run("exact, 2 extra workers", full); run("exact, 1 process", full, ["SET max_parallel_workers_per_gather = 0"])
+    one("CREATE TABLE hv (id int, base int, v halfvec(1024) NOT NULL)"); one("ALTER TABLE hv ALTER COLUMN v SET STORAGE PLAIN"); one("INSERT INTO hv SELECT id, base, v::halfvec(1024) FROM vecs"); one("VACUUM ANALYZE hv"); emit("halfvec_table", {"bytes": one("SELECT pg_table_size('hv')")[0]})
+    plain = "SELECT id FROM hv WHERE ORDER BY v <=> %s::halfvec(1024) LIMIT 150"
+    run("exact halfvec in line, 2 extra workers", plain); run("exact halfvec in line, 1 process", plain, ["SET max_parallel_workers_per_gather = 0"])
     with Peak() as p: b = timed("CREATE INDEX vp ON vecs USING paradedb (id, base, v vector_cosine_ops)")
     emit("vec_build", {"kind": "paradedb ivf", "seconds": b, "bytes": size("vp"), **p.out()}); one("VACUUM ANALYZE vecs")
-    for k in (10, 25, 100, 400): run(f"paradedb ivf probe {k}", full, [f"SET paradedb.vector_cluster_max_probe = {k}"])
+    for k in (25, 100, 200, 400): run(f"paradedb ivf probe {k}", full, [f"SET paradedb.vector_cluster_max_probe = {k}"])
     one("DROP INDEX vp")
     with Peak() as p: b = timed("CREATE INDEX vh ON vecs USING hnsw ((v::halfvec(1024)) halfvec_cosine_ops)")
     emit("vec_build", {"kind": "pgvector hnsw halfvec", "seconds": b, "bytes": size("vh"), **p.out()}); half = "SELECT id FROM vecs WHERE ORDER BY v::halfvec(1024) <=> %s::halfvec(1024) LIMIT 150"

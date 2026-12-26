@@ -13,10 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: smoke, step: main, files: 500 }
           - { name: full, step: main, files: 10000 }
           - { name: vectors, step: vectors, files: 0 }
-          - { name: standby, step: standby, files: 500 }
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

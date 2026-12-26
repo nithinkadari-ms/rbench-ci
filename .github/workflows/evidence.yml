@@ -21,11 +21,11 @@ on:
         default: evidence
         type: string
       select:
-        description: "smoke = two questions per type (one follow-up chat); rest = all but the smoke questions; all; regression = all, restricted to the fixed regression questions (src/eval/regression/cases.jsonl); grade = only grade grade_runs; data = only build and upload the question set (no engine run, no grading, no model calls)"
+        description: "smoke = two questions per type (one follow-up chat); rest = all but the smoke questions; all; regression = all, restricted to the fixed regression questions (src/eval/regression/cases.jsonl); grade = only grade grade_runs; data = only build and upload the question set (no engine run, no grading, no model calls); slides-dry = upload the set's decks with slide readings on against a stand-in for Claude and count slides sent, picture only and left out (no question, no key, no paid call)"
         required: true
         default: smoke
         type: choice
-        options: [smoke, rest, all, regression, grade, data]
+        options: [smoke, rest, all, regression, grade, data, slides-dry]
       types:
         description: "Empty = stage 1 (discovery set, ~13 per type); a comma list of case types = stage 2 (n per type, other documents); stage3:a,b = stage 3 (new sources) for those types"
         required: false
@@ -258,7 +258,9 @@ jobs:
         env:
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
         run: |
-          if [ -n "$COHERE_API_KEY" ]; then
+          if [ "${{ inputs.select }}" = slides-dry ]; then
+            echo "mode=none" >> "$GITHUB_OUTPUT"; echo "providers: stand-ins of the dry run"
+          elif [ -n "$COHERE_API_KEY" ]; then
             echo "mode=cohere" >> "$GITHUB_OUTPUT"; echo "providers: Cohere (COHERE_API_KEY is set)"
           else
             echo "mode=local" >> "$GITHUB_OUTPUT"; echo "providers: open models on the runner (COHERE_API_KEY is empty)"
@@ -376,7 +378,17 @@ jobs:
             echo "CONTEXTUAL__RETRIEVAL__RERANK_CAP=50"
           } >> "$GITHUB_ENV"
           echo "Cohere stand-in with open models on 127.0.0.1:8977"
+      - name: Slide dry run
+        if: inputs.select == 'slides-dry'
+        env:
+          EVID_PG_URL: postgres://contextual:contextual@localhost:5432/contextual_evid
+        run: |
+          . "$RUNNER_TEMP/venv/bin/activate"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
+          python src/eval/evidence/slides_dry_run.py --worker "$RUNNER_TEMP/bin/contextual-worker" --config "$RUNNER_TEMP/evid.toml" \
+            --set "$EVID" --out "$RUNNER_TEMP/out" --shard "${{ matrix.shard }}/${{ strategy.job-total }}"
       - name: Run
+        if: inputs.select != 'slides-dry'
         env:
           EVID_PG_URL: postgres://contextual:contextual@localhost:5432/contextual_evid
           AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
@@ -394,6 +406,10 @@ jobs:
               *) echo "::error::engine_env entries must be CONTEXTUAL__SECTION__KEY=value"; exit 1 ;;
             esac
           done
+          # Slide readings use the agent's endpoint (the engine appends /messages to a base ending in /v1).
+          if [ "${CONTEXTUAL__SLIDE_READINGS__ENABLED:-}" = true ] && [ -n "$AGENT_BASE_URL" ]; then
+            b="${AGENT_BASE_URL%/}"; export CONTEXTUAL__SLIDE_READINGS__BASE_URL="${b%/v1}/v1"
+          fi
           . "$RUNNER_TEMP/venv/bin/activate"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
           if [ -z "$AGENT_API_KEY" ]; then echo "AGENT_API_KEY is needed"; exit 1; fi
@@ -425,7 +441,7 @@ jobs:
 
   grade:
     needs: [plan, run]
-    if: ${{ !cancelled() && inputs.select != 'data' }}
+    if: ${{ !cancelled() && inputs.select != 'data' && inputs.select != 'slides-dry' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

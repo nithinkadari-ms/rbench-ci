@@ -1,0 +1,62 @@
+name: kbx-groonga
+on:
+  push:
+    branches: [kbx-groonga]
+permissions:
+  contents: read
+concurrency:
+  group: kbx-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: { VER: "16.2.0" }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - id: c
+        uses: actions/cache@v4
+        with: { path: ~/grn, key: "grn-16.2.0-${{ runner.os }}-v1" }
+      - name: Build the engine from its release source
+        if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfLO https://packages.groonga.org/source/groonga/groonga-$VER.tar.gz || curl -sSfLO https://github.com/groonga/groonga/releases/download/v$VER/groonga-$VER.tar.gz
+          sha256sum groonga-$VER.tar.gz; mkdir src && tar xf groonga-$VER.tar.gz -C src --strip-components=1
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake pkg-config zlib1g-dev liblz4-dev libzstd-dev libxxhash-dev > /dev/null
+          cmake -S src -B b -G Ninja --preset=release-default -DCMAKE_INSTALL_PREFIX=$HOME/grn || cmake -S src -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/grn
+          time ninja -C b > build.log 2>&1 || (tail -40 build.log; exit 1); ninja -C b install > /dev/null
+      - name: Set up
+        run: |
+          pip install --quiet numpy; find ~/grn -name 'libgroonga.so*' | xargs ls -la; L=$(dirname $(find ~/grn -name 'libgroonga.so' | head -1))
+          echo "LD_LIBRARY_PATH=$L:$LD_LIBRARY_PATH" >> $GITHUB_ENV; echo "LIBGROONGA=$L/libgroonga.so" >> $GITHUB_ENV
+          gcc -O2 -shared -fPIC -o engine/bm25.so engine/bm25.c -I$HOME/grn/include/groonga -L$L -lgroonga -lm; nproc; free -m | head -2
+      - name: Smoke, 500 files
+        run: |
+          python kit/gen.py ds --files 500 && python kit/reference.py ds && mkdir -p outs
+          for s in build search cold small fresh crash delete vectors; do echo "== $s"; timeout 900 python engine/groonga_test.py $s ds outs; done
+      - name: Full, 10,000 files
+        run: |
+          python kit/gen.py data && python kit/reference.py data && mkdir -p out; T=engine/groonga_test.py
+          python $T build data out; python $T search data out
+          sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; python $T cold data out
+          sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
+          sudo systemd-run --scope -q -p MemoryMax=512M -p MemorySwapMax=0 -E LIBGROONGA=$LIBGROONGA -E LD_LIBRARY_PATH=$LD_LIBRARY_PATH $(which python) $T small data out || echo "small memory failed $?"
+          sudo chown -R $(id -u) out
+          python $T crash data out; cp -r --sparse=always out/idx out/idx0
+          python $T fresh data out; rm -rf out/idx; mv out/idx0 out/idx; python $T delete data out; python $T vectors data out
+      - name: Collect
+        if: always()
+        run: |
+          python - <<'P'
+          import glob, json, os
+          for o in ("outs", "out"):
+              r = {}
+              for f in sorted(glob.glob(o + "/part_*.json")): r[f.split("part_")[1][:-5]] = json.load(open(f))
+              if os.path.isdir(o): json.dump(r, open(o + "/result.json", "w"), indent=1)
+          P
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: result, path: "out*/*.json", retention-days: 14 }

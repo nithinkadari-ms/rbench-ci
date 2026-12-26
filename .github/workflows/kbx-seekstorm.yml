@@ -1,0 +1,93 @@
+name: kbx-seekstorm
+on:
+  push:
+    branches: [kbx-seekstorm]
+permissions:
+  contents: read
+concurrency:
+  group: kbx-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env: { SS: ./bench/target/release/ss, TV: ./bench/target/release/tv }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install --quiet numpy && nproc && lscpu | grep -E 'Model name|per core' && free -m | head -2 && rustc --version
+      - name: Build
+        run: |
+          cd bench && (time cargo build --release -p tv) 2>&1 | tail -4 && (time cargo build --release -p ss) 2>&1 | tail -4 && cargo build --release -p base 2>&1 | tail -1
+          for x in base tv ss; do echo "RESULT size_$x {\"bytes\": $(stat -c %s target/release/$x), \"crates\": $(cargo tree -p $x -e normal --prefix none | sort -u | wc -l)}"; done | tee ../log.txt
+          cargo tree -p ss -e normal --prefix none -f '{p} | {l}' | sort -u | awk -F'|' '{print $2}' | sort | uniq -c | sort -rn
+          cp Cargo.lock ../Cargo.lock.used
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: "bench/target/release/ss", retention-days: 3 }
+      - name: Smoke
+        run: |
+          set -o pipefail
+          python kit/gen.py small --files 500 && python kit/reference.py small
+          for x in ss tv; do B=./bench/target/release/$x; $B build small i_$x && $B search small i_$x a_$x.json s && python kit/score.py small a_$x.json && $B delete small i_$x && $B fresh small i_$x && $B canary small c_$x || exit 1; done
+      - name: Data
+        run: python kit/gen.py data && python kit/reference.py data && rm -rf i_* c_*
+      - name: Full
+        run: |
+          set -x; drop() { sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; }
+          {
+          $TV build data tv0; $SS build data ss0; $SS build data ss1 1; $SS build data ss_stored 0 stored; rm -rf ss_stored
+          cp -r ss0 ssram; sed -i 's/"access_type": *"Mmap"/"access_type":"Ram"/' ssram/index.json ssram/shards/*/index.json; grep -rh access_type ssram --include=index.json | head -3; du -sh ss0/shards/0/*
+          for i in tv0:$TV ss0:$SS ss1:$SS ssram:$SS; do n=${i%%:*}; b=${i##*:}; $b search data $n a_$n.json search_$n; echo "RESULT quality_$n $(python kit/score.py data a_$n.json)"; done
+          for i in tv0:$TV ss0:$SS ssram:$SS; do n=${i%%:*}; b=${i##*:}; drop; $b cold data $n cold_$n; done
+          for i in tv0:$TV ss0:$SS ssram:$SS; do n=${i%%:*}; b=${i##*:}; drop; sudo systemd-run --scope -q -p MemoryMax=512M -p MemorySwapMax=0 $b search data $n b_$n.json small512_$n || echo "RESULT small512_fail_$n {\"exit\": $?}"; done
+          for i in tv0:$TV ss0:$SS; do n=${i%%:*}; b=${i##*:}; drop; sudo systemd-run --scope -q -p MemoryMax=128M -p MemorySwapMax=0 $b search data $n b_$n.json small128_$n || echo "RESULT small128_fail_$n {\"exit\": $?}"; done
+          sudo chown -R $(id -u) .
+          for i in tv0:$TV ss0:$SS; do n=${i%%:*}; b=${i##*:}; cp -r $n w_$n; $b delete data w_$n | sed "s/RESULT delete/RESULT delete_$n/"; rm -rf w_$n; cp -r $n w_$n; $b fresh data w_$n | sed "s/RESULT fresh/RESULT fresh_$n/"; rm -rf w_$n; $b canary data can_$n | sed "s/RESULT canary/RESULT canary_$n/"; done
+          for i in tv0:$TV ss0:$SS; do n=${i%%:*}; b=${i##*:}; python bench/crash.py $b data $n $n 20; done
+          for x in tv:$TV ss:$SS; do n=${x%%:*}; b=${x##*:}; rm -rf by; $b bases data by | sed "s/RESULT /RESULT ${n}_/"; $b basesearch data by | sed "s/RESULT /RESULT ${n}_/"; done
+          rm -rf by1; $SS bases data by1 1 | sed "s/RESULT /RESULT ss_1shard_/"; $SS basesearch data by1 | sed "s/RESULT /RESULT ss_1shard_/"
+          $TV many data m_tv 200 | sed "s/RESULT /RESULT tv_/"; $SS many data m_ss 50 1 | sed "s/RESULT /RESULT ss_/"; $SS many data m_ss2 200 1 | sed "s/RESULT /RESULT ss200_/"
+          } 2>&1 | tee -a log.txt
+      - if: always()
+        run: mkdir -p out && python bench/collect.py log.txt out/result.json; cp Cargo.lock.used log.txt out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: result, path: out/, retention-days: 14 }
+  vectors:
+    needs: linux
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v4
+        with: { name: bins }
+      - run: |
+          pip install --quiet numpy; chmod +x ss; mkdir v out; python bench/vectors.py v; ls -la v
+          { for k in "none none 0" "none auto 1,2,4,8,16,32,0" "i8 auto 1,2,4,8,16,32,0" "turbo auto 4,8,16,32,0"; do set -- $k; ./ss vecbuild v vx $1 $2; ./ss vecsearch v vx $3 | sed "s/RESULT vecsearch/RESULT vecsearch_$1_$2/"; done; } 2>&1 | tee log.txt
+          python bench/collect.py log.txt out/vectors.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: vectors, path: out/, retention-days: 14 }
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install --quiet numpy && cd bench && cargo build --release -p tv -p ss 2>&1 | tail -3 && for x in tv ss; do echo "RESULT win_size_$x {\"bytes\": $(stat -c %s target/release/$x.exe)}"; done | tee ../log.txt
+      - run: |
+          python kit/gen.py small --files 500 && python kit/reference.py small
+          { for x in ss tv; do B=./bench/target/release/$x.exe; $B build small i_$x; $B search small i_$x a_$x.json search_$x; echo "RESULT quality_$x $(python kit/score.py small a_$x.json)"; $B delete small i_$x; $B fresh small i_$x; $B canary small c_$x; $B many small m_$x 20 1; done; } 2>&1 | tee -a log.txt
+          mkdir -p out && python bench/collect.py log.txt out/windows.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows, path: out/, retention-days: 14 }

@@ -61,6 +61,12 @@ on:
         required: false
         default: ""
         type: string
+      set:
+        description: "Use this prepared question set instead of building one (types and n are then ignored): <name>.tgz.enc.* on the bench-data branch of the source repository"
+        required: false
+        default: ""
+        type: choice
+        options: ["", textcode-dev, textcode-sealed, slides-dev, slides-sealed]
       grade_runs:
         description: "Grade the evid-run-* artifacts of these earlier runs too, space-separated (with select = grade: only these)"
         required: false
@@ -157,7 +163,31 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
+      - uses: actions/checkout@v4
+        if: inputs.set != ''
+        with:
+          repository: nithinkadari55/Contextual
+          ref: bench-data
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: prepared
+      - name: Prepared question set
+        if: inputs.set != ''
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          SET: ${{ inputs.set }}
+        run: |
+          set -euo pipefail
+          cd prepared
+          grep -F " $SET.tgz.enc." SHA256SUMS > "$RUNNER_TEMP/sums"
+          sha256sum --quiet -c "$RUNNER_TEMP/sums"
+          mkdir -p "$EVID"
+          awk '{print $2}' "$RUNNER_TEMP/sums" | sort | xargs cat | openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY | tar xzf - -C "$EVID"
+          test -s "$EVID/questions.jsonl" && test -s "$EVID/chats.jsonl"
+          echo "prepared set $SET: questions $(wc -l < "$EVID/questions.jsonl"), chats $(wc -l < "$EVID/chats.jsonl")"
+          du -sh "$EVID"
       - name: Build the question set
+        if: inputs.set == ''
         env:
           E2E_MODE: full
         run: |

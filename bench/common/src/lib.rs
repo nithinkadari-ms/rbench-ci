@@ -104,4 +104,4 @@ pub fn under_load(f: &SearchFn, qs: &[Query], work: impl FnOnce() -> Value) -> V
 }
 pub fn emit(name: &str, v: Value) { println!("RESULT {name} {v}"); std::io::stdout().flush().unwrap(); }
 pub fn secs(t: Instant) -> f64 { r(t.elapsed().as_secs_f64()) }
-pub fn canary() -> &'static str { "zqxwvkjcanaryplainwordthatmustvanishfromdisk0918273645" }
+pub fn canary() -> &'static str { "zlpvbskchfptkqwfxkbjrlhqhdgzzsggbbjjhhmn" }

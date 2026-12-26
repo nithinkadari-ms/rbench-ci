@@ -108,7 +108,7 @@ async fn main() {
         "vecbuild" => {
             let dim = 1024usize; let bytes = std::fs::read(format!("{data}/vec.f32")).unwrap(); let _ = std::fs::remove_dir_all(p); std::fs::create_dir_all(p).unwrap();
             let q = match a[4].as_str() { "i8" => Quantization::ScalarQuantizationI8, "turbo" => Quantization::TurboQuantI8, _ => Quantization::None };
-            let c = IndexConfig { name: "test".into(), clustering: if a[5] == "auto" { Clustering::Auto } else { Clustering::None }, inference: Inference::External { dimensions: dim, precision: Precision::F32, quantization: q, similarity: VectorSimilarity::Dot }, ..Default::default() };
+            let c = IndexConfig { name: "test".into(), clustering: if a[5] == "auto" { Clustering::Auto } else { Clustering::None }, inference: Inference::External { dimensions: dim, precision: Precision::F32, quantization: q, similarity: if a.get(6).is_some_and(|x| x == "cosine") { VectorSimilarity::Cosine } else { VectorSimilarity::Dot } }, ..Default::default() };
             let s = vec![SchemaField::new("vector").field_type(FieldType::Json).store(false).index_lexical(false).index_vector(true), SchemaField::new("n").field_type(FieldType::Text).store(false).index_lexical(true)];
             let ix = create_index(p, c, &s, &[]).mute(true).await.unwrap(); let t = Instant::now();
             for (i, v) in bytes.chunks_exact(dim * 4).enumerate() { let v: Vec<f32> = v.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(); let mut d = Document::new(); d.insert("vector".into(), json!(v)); d.insert("n".into(), json!(format!("n{}", i % 10))); ix.index_document(d, FileType::None).await; }
@@ -118,10 +118,10 @@ async fn main() {
             let dim = 1024usize; let fl = |f: &str| std::fs::read(format!("{data}/{f}")).unwrap(); let q: Vec<Vec<f32>> = fl("q.f32").chunks_exact(dim * 4).map(|v| v.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()).collect();
             let truth: Vec<Vec<u64>> = fl("truth.u32").chunks_exact(150 * 4).map(|v| v.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64).collect()).collect();
             let t = Instant::now(); let ix = open_index(p).await.unwrap(); let o = secs(t); let idle = mem(); let mut out = Vec::new(); let probes: Vec<usize> = a[4].split(',').map(|x| x.parse().unwrap()).collect();
-            for np in probes { let mut ms = Vec::new(); let mut hit = 0; let mut seen = 0; for pass in 0..2 { for (i, v) in q.iter().enumerate() {
+            for np in probes { let mut ms = Vec::new(); let mut hit = 0; let mut seen = 0; let mut returned = 0; for pass in 0..2 { for (i, v) in q.iter().enumerate() {
                 let r = SearchRequest { query_string: "", query_vector: Some(QueryVector::VecF32(v.clone())), length: 150, result_type: ResultType::Topk, return_documents: None, search_mode: SearchMode::Vector { similarity_threshold: None, ann_mode: if np == 0 { AnnMode::All } else { AnnMode::Nprobe(np) } }, ..Default::default() };
-                let t = Instant::now(); let r = ix.search(r).await; if pass == 1 { ms.push(t.elapsed().as_secs_f64() * 1000.0); seen += r.observed_vector_count; hit += r.results.iter().filter(|x| truth[i].contains(&(x.doc_id as u64))).count(); }
-            } } out.push(json!({"nprobe": np, "recall150": hit as f64 / (150 * q.len()) as f64, "ms": pct(&ms), "vectors_seen": seen / q.len()})); }
+                let t = Instant::now(); let r = ix.search(r).await; if pass == 1 { ms.push(t.elapsed().as_secs_f64() * 1000.0); seen += r.observed_vector_count; returned += r.results.len(); hit += r.results.iter().filter(|x| truth[i].contains(&(x.doc_id as u64))).count(); }
+            } } out.push(json!({"nprobe": np, "recall150": hit as f64 / (150 * q.len()) as f64, "ms": pct(&ms), "vectors_seen": seen / q.len(), "returned": returned / q.len()})); }
             emit("vecsearch", json!({"index": dir, "open_s": o, "idle": idle, "runs": out, "memory": mem()}));
         }
         _ => panic!("command"),

@@ -1,6 +1,6 @@
 """usage: crash.py BIN DATA IDX NAME ROUNDS. Kills the writer with -9 at a random time, then opens a copy and checks what was committed."""
 import json, random, shutil, subprocess, sys, time
-b, data, idx, name, rounds = sys.argv[1:5] + [int(sys.argv[5])]; random.seed(7); out = []
+b, data, idx, name = sys.argv[1:5]; rounds = int(sys.argv[5]); random.seed(int(sys.argv[6]) if len(sys.argv) > 6 else 7); out = []
 for k in range(rounds):
     shutil.rmtree("crash_idx", ignore_errors=True); shutil.copytree(idx, "crash_idx")
     p = subprocess.Popen([b, "crashwrite", data, "crash_idx"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); last = -1; line = p.stdout.readline(); stop = time.time() + random.uniform(0.05, 2.5)

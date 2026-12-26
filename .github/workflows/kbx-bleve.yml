@@ -1,0 +1,102 @@
+name: Index comparison (Bleve)
+on:
+  push:
+    branches: [kbx-bleve]
+permissions:
+  contents: read
+concurrency:
+  group: kbx-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BLEVE_REV: 47abf185f1ddb0c725c6546b584f06efeb93b22e
+      FAISS_REV: fff814dea2bdda020363506904979b204ee201aa
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Initialize result
+        run: python kit/run_comparison.py bleve init out/result.json --revision "$BLEVE_REV"
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27.4', cache: false }
+      - name: Runner and dependencies
+        run: |
+          python -m pip install --quiet numpy==2.2.6
+          nproc
+          free -m
+          cat /etc/os-release
+          go version
+      - name: Build pinned Bleve without vector bindings
+        id: lexical_build
+        run: |
+          mkdir -p bin .deps/bleve
+          git -C .deps/bleve init -q
+          git -C .deps/bleve fetch --depth=1 https://github.com/blevesearch/bleve.git "$BLEVE_REV"
+          git -C .deps/bleve checkout --detach FETCH_HEAD
+          test "$(git -C .deps/bleve rev-parse HEAD)" = "$BLEVE_REV"
+          (cd .deps/bleve && CGO_ENABLED=0 go build -trimpath -o "$GITHUB_WORKSPACE/bin/index-comparison" "$GITHUB_WORKSPACE/kit/blevebench.go")
+          go version -m bin/index-comparison
+          zap_dir=$(cd .deps/bleve && go list -m -f '{{.Dir}}' github.com/blevesearch/zapx/v17)
+          if test -n "$zap_dir"; then
+            rg -n 'mmap\.Map|\.Unmap\(|func .*Cardinality\(|func .*MergeUsing\(' "$zap_dir" -g '*.go' -g '!**/*_test.go' || true
+          fi
+      - name: Smoke (500 files)
+        run: |
+          python kit/gen.py smoke-data --files 500
+          python kit/reference.py smoke-data
+          python kit/run_comparison.py bleve smoke out/result.json --revision "$BLEVE_REV" --binary bin/index-comparison --data smoke-data --scratch smoke-run
+      - name: Full (10,000 files)
+        run: |
+          python kit/gen.py data
+          python kit/reference.py data
+          python kit/run_comparison.py bleve full out/result.json --revision "$BLEVE_REV" --binary bin/index-comparison --data data --scratch full-run
+      - name: Build pinned CPU Faiss and vector-enabled Bleve
+        id: vectors_build
+        if: ${{ !cancelled() && steps.lexical_build.outcome == 'success' }}
+        timeout-minutes: 45
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev
+          mkdir -p .deps/faiss
+          git -C .deps/faiss init -q
+          git -C .deps/faiss fetch --depth=1 https://github.com/blevesearch/faiss.git "$FAISS_REV"
+          git -C .deps/faiss checkout --detach FETCH_HEAD
+          test "$(git -C .deps/faiss rev-parse HEAD)" = "$FAISS_REV"
+          cmake -S .deps/faiss -B .deps/faiss-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/.deps/faiss-install" \
+            -DFAISS_ENABLE_GPU=OFF -DFAISS_ENABLE_C_API=ON -DFAISS_ENABLE_PYTHON=OFF \
+            -DFAISS_ENABLE_EXTRAS=OFF -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=ON \
+            -DFAISS_OPT_LEVEL=generic -DBLA_VENDOR=OpenBLAS
+          cmake --build .deps/faiss-build --parallel "$(nproc)"
+          cmake --install .deps/faiss-build
+          export CGO_CFLAGS="-I$GITHUB_WORKSPACE/.deps/faiss -I$GITHUB_WORKSPACE/.deps/faiss-install/include"
+          export CGO_LDFLAGS="-L$GITHUB_WORKSPACE/.deps/faiss-build/c_api -L$GITHUB_WORKSPACE/.deps/faiss-build/faiss -lfaiss"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/.deps/faiss-build/c_api:$GITHUB_WORKSPACE/.deps/faiss-build/faiss"
+          (cd .deps/bleve && CGO_ENABLED=1 go build -tags vectors -trimpath -o "$GITHUB_WORKSPACE/bin/index-vectors" "$GITHUB_WORKSPACE/kit/vectorbench.go")
+          ldd bin/index-vectors
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+      - name: Vector build failure
+        if: failure() && steps.vectors_build.outcome == 'failure'
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path('out/result.json')
+          result = json.loads(path.read_text())
+          for record in (result, result['smoke']):
+              record['reasons']['vectors'] = 'Faiss or Bleve vector build failed. See the vector build step in this run.'
+          path.write_text(json.dumps(result, indent=2) + '\n')
+          PY
+      - name: Vector smoke (20,000) and full (100,000)
+        if: ${{ !cancelled() && steps.vectors_build.outcome == 'success' }}
+        run: |
+          python kit/run_vectors.py smoke bin/index-vectors out/result.json smoke-vectors
+          python kit/run_vectors.py full bin/index-vectors out/result.json full-vectors
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: result, path: out/result.json, retention-days: 14 }

@@ -346,7 +346,7 @@ def main():
     ap.add_argument("--files", nargs="*", default=[])
     args = ap.parse_args()
     part, parts = (int(x) for x in args.part.split("/"))
-    if args.mode in ("target", "pictures", "decks", "pool"):
+    if args.mode in ("target", "pictures", "decks", "pool", "repeat"):
         order = decks(args)
         names = {}
         for i, (k, path) in enumerate(order, 1):
@@ -382,6 +382,14 @@ def main():
             for _, path in order[first : at + 1]:
                 show(names[path], w, w.parse(path), path == target)
             show("again", w, w.parse(target), False)
+            w.close()
+    elif args.mode == "repeat":
+        # What a warm worker keeps after each file: the target, and an ordinary deck, by turns.
+        plain = order[2][1]
+        for name, new, path, times in (("target, new", True, target, 12), ("deck 03, old", False, plain, 12), ("deck 03, new", True, plain, 12)):
+            w = Worker(args, config(args), new=new)
+            for i in range(times):
+                show(f"{name}, time {i + 1}", w, w.parse(path), False)
             w.close()
     elif args.mode == "pictures":
         with tempfile.TemporaryDirectory() as folder:

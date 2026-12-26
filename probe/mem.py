@@ -224,6 +224,32 @@ def decks(args):
     return order
 
 
+def without(path, folder):
+    """Copies of the deck, each with one picture made 8 x 8 pixels, then with all of them."""
+    import io, zipfile
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    z = zipfile.ZipFile(path)
+    media = sorted(i.filename for i in z.infolist() if "/media/" in i.filename)
+    for n, small in enumerate([[m] for m in media] + [media], 1):
+        out = Path(folder) / f"variant{n}.pptx"
+        sizes = []
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as new:
+            for i in z.infolist():
+                data = z.read(i)
+                if i.filename in small:
+                    try:
+                        im = Image.open(io.BytesIO(data))
+                        sizes.append(f"{im.format} {im.mode} {im.width}x{im.height}")
+                        tiny = io.BytesIO()
+                        im.resize((8, 8)).save(tiny, im.format)
+                        data = tiny.getvalue()
+                    except Exception as error:
+                        sizes.append(type(error).__name__)
+                new.writestr(i.filename, data)
+        yield (f"picture {n} small ({sizes[0]})" if len(small) == 1 else "all pictures small"), out
+
+
 def pool(args, order, at, names):
     """The engine's own pool and limit: the shard's decks up to the target, as uploads."""
     import contextual
@@ -273,7 +299,7 @@ def main():
     ap.add_argument("--target", default="")
     ap.add_argument("--files", nargs="*", default=[])
     args = ap.parse_args()
-    if args.mode in ("target", "decks", "pool"):
+    if args.mode in ("target", "pictures", "decks", "pool"):
         order = decks(args)
         names = {}
         for i, (k, path) in enumerate(order, 1):
@@ -300,6 +326,12 @@ def main():
             show(names[path], w, w.parse(path), path == target)
         show("again", w, w.parse(target), False)
         w.close()
+    elif args.mode == "pictures":
+        with tempfile.TemporaryDirectory() as folder:
+            for name, path in without(target, folder):
+                w = Worker(args, config(args))
+                show(name, w, w.parse(path))
+                w.close()
     elif args.mode == "decks":
         for _, path in order:
             w = Worker(args, config(args))

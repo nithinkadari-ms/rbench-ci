@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [target, decks, pool, files]
+        mode: [target, pictures, decks, pool, files]
     services:
       postgres:
         image: pgvector/pgvector:0.8.0-pg17
@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           test -x "$RUNNER_TEMP/renderers/deckcraft-cli"
-          gh run download "$BIN_RUN" -R "$GITHUB_REPOSITORY" -n "$BIN_NAME" -D "$RUNNER_TEMP/dl"
+          for i in $(seq 1 60); do gh run download "$BIN_RUN" -R "$GITHUB_REPOSITORY" -n "$BIN_NAME" -D "$RUNNER_TEMP/dl" 2> /dev/null && break; sleep 60; done
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP"/dl/*.enc | tar xzf - -C "$RUNNER_TEMP"
           rm -rf "$RUNNER_TEMP/dl"
           echo "binary commit $(cat "$RUNNER_TEMP/bin/commit.txt")"
@@ -81,7 +81,9 @@ jobs:
             git clone --quiet --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
             git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx tiff webp html epub; do printf 'tests/data/%s/sources ' "$f"; done)
           fi
-          sudo apt-get install -y -q gdb > /dev/null
+          (sudo apt-get update -q && sudo apt-get install -y -q gdb) > /dev/null 2>&1 || echo "::warning::no gdb"
+          command -v gdb || true
+          pip install --quiet Pillow==10.4.0
           sudo sysctl -q kernel.yama.ptrace_scope=0
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | head -2
       - name: Measure
@@ -110,43 +112,7 @@ jobs:
           fi
           "$py" -u ci/probe/mem.py "$MODE" --worker "$RUNNER_TEMP/bin/contextual-worker" --lib "$RUNNER_TEMP/bin" --src "$GITHUB_WORKSPACE/src" --eval "$GITHUB_WORKSPACE/tools" \
             --models "$GITHUB_WORKSPACE/src/.models" --renderers "$RUNNER_TEMP/renderers" --set "$RUNNER_TEMP/set" --target 30c3c3bad21f --files "${files[@]}"
-  build-cp7:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: nithinkadari55/Contextual
-          ref: eec5887105114c02f66aad8831d46d2f0c6db762
-          ssh-key: ${{ secrets.SRC_KEY }}
-          persist-credentials: false
-          path: src
-      - name: Toolchain
-        working-directory: src
-        run: rustup toolchain install && rustc --version && git rev-parse HEAD
-      - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src, shared-key: deckmem-release, cache-on-failure: true }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
-      - name: Build
-        working-directory: src
-        env:
-          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bin"
-          cargo build --release -p contextual-worker --bin contextual-worker
-          cp target/release/contextual-worker "$RUNNER_TEMP/bin/"
-          find target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp {} "$RUNNER_TEMP/bin/" \;
-          git rev-parse HEAD > "$RUNNER_TEMP/bin/commit.txt"
-          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/deckmem-cp7.tgz.enc"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: deckmem-cp7
-          path: ${{ runner.temp }}/deckmem-cp7.tgz.enc
-          retention-days: 7
   cp7:
-    needs: build-cp7
     name: cp7 ${{ matrix.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -195,12 +161,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
-          BIN_RUN: ${{ github.run_id }}
+          BIN_RUN: "51985942587"
           BIN_NAME: deckmem-cp7
         run: |
           set -euo pipefail
           test -x "$RUNNER_TEMP/renderers/deckcraft-cli"
-          gh run download "$BIN_RUN" -R "$GITHUB_REPOSITORY" -n "$BIN_NAME" -D "$RUNNER_TEMP/dl"
+          for i in $(seq 1 60); do gh run download "$BIN_RUN" -R "$GITHUB_REPOSITORY" -n "$BIN_NAME" -D "$RUNNER_TEMP/dl" 2> /dev/null && break; sleep 60; done
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP"/dl/*.enc | tar xzf - -C "$RUNNER_TEMP"
           rm -rf "$RUNNER_TEMP/dl"
           echo "binary commit $(cat "$RUNNER_TEMP/bin/commit.txt")"
@@ -213,7 +179,9 @@ jobs:
             git clone --quiet --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
             git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx tiff webp html epub; do printf 'tests/data/%s/sources ' "$f"; done)
           fi
-          sudo apt-get install -y -q gdb > /dev/null
+          (sudo apt-get update -q && sudo apt-get install -y -q gdb) > /dev/null 2>&1 || echo "::warning::no gdb"
+          command -v gdb || true
+          pip install --quiet Pillow==10.4.0
           sudo sysctl -q kernel.yama.ptrace_scope=0
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | head -2
       - name: Measure

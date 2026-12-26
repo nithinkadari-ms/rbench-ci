@@ -23,7 +23,7 @@ def main():
         shutil.rmtree(idx, ignore_errors=True); os.makedirs(idx); t = time.time(); i = tantivy.Index(SCHEMA, path=idx); w = i.writer(256_000_000, 2)
         add(w, f"{data}/corpus.jsonl"); w.commit(); w.wait_merging_threads(); i.reload()
         w = i.writer(64_000_000, 1); ids = [s for s in (i.searcher().segment_ids() if hasattr(i.searcher(), "segment_ids") else [])]
-        print(json.dumps({"build_s": round(time.time() - t, 1), "build_peak_mb": round(peak()), "segments": i.searcher().num_segments,
+        print(json.dumps({"build_s": round(time.time() - t, 1), "build_peak_mb": round(peak()), "segments": i.searcher().num_segments, "docs": i.searcher().num_docs, "corpus_lines": sum(1 for _ in open(f"{data}/corpus.jsonl")), "corpus_bytes": os.path.getsize(f"{data}/corpus.jsonl"),
                           "disk_bytes": sum(os.path.getsize(f"{idx}/{f}") for f in os.listdir(idx))})); return
     qs = [json.loads(l) for l in open(f"{data}/queries.jsonl")]; t = time.time(); i = tantivy.Index.open(idx); s = i.searcher()
     def run(q, based, s=s):
@@ -42,10 +42,15 @@ def main():
         answers[name] = {str(q["id"]): ids for q, (_, ids) in zip(qs, got)}
     json.dump(answers, open(f"{out}/answers.json", "w")); res["search_peak_mb"] = round(peak())
     res["quality"] = json.loads(subprocess.check_output([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "score.py"), data, f"{out}/answers.json"]))
+    count = lambda w: i.searcher().search(tantivy.Query.term_query(i.schema, "text", w, "freq"), 150).count
+    raw = lambda w: any(w.encode() in open(f"{idx}/{f}", "rb").read() for f in os.listdir(idx))
+    res["marker_before"] = [count("marker000123"), count("marker000222"), i.searcher().num_docs]
     for n in (1, 100):
         t = time.time(); w = i.writer(64_000_000, 1)
         for f in range(123, 123 + n): w.delete_documents_by_term("file", f) if hasattr(w, "delete_documents_by_term") else w.delete_documents("file", f)
         w.commit(); i.reload(); res[f"delete_{n}_hidden_s"] = round(time.time() - t, 3); w.wait_merging_threads()
-    t = time.time(); w = i.writer(64_000_000, 1); add(w, f"{data}/new_file.jsonl"); w.commit(); i.reload(); res["fresh_s"] = round(time.time() - t, 3)
+        i.reload(); res[f"after_delete_{n}"] = {"marker000123": count("marker000123"), "marker000222": count("marker000222"), "docs": i.searcher().num_docs,
+                                               "segments": i.searcher().num_segments, "marker_bytes_on_disk": raw("000123")}
+    t = time.time(); w = i.writer(64_000_000, 1); add(w, f"{data}/new_file.jsonl"); w.commit(); i.reload(); res["fresh_s"] = round(time.time() - t, 3); res["fresh_found"] = count("marker010000")
     print(json.dumps(res))
 main()

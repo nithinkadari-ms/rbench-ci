@@ -7,7 +7,7 @@ import argparse, hashlib, json, os, re, signal, struct, subprocess, sys, tempfil
 from pathlib import Path
 
 MB = 1 << 20
-STOP = 9 << 30  # a worker over this is stopped: the machine has 16 GiB
+STOP = 12 << 30  # a worker over this is stopped: the machine has 16 GiB
 HZ = os.sysconf("SC_CLK_TCK")
 
 
@@ -170,10 +170,11 @@ def job(path, cfg):
 class Worker:
     """A warm worker (`--serve`), driven as the pool drives one, with no memory limit."""
 
-    def __init__(self, args, cfg, trace=0, new=False):
+    def __init__(self, args, cfg, trace=0, build="new"):
         self.cfg, self.dir = cfg, tempfile.TemporaryDirectory()
-        self.p = subprocess.Popen([args.worker2 if new else args.worker, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env=docling_env(cfg, args.models, args.lib2 if new else args.lib, self.dir.name), start_new_session=True)
+        worker, lib = args.builds[build]
+        self.p = subprocess.Popen([worker, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env=docling_env(cfg, args.models, lib, self.dir.name), start_new_session=True)
         self.s = Sampler(self.p.pid, trace)
         self.s.start()
 
@@ -193,8 +194,9 @@ class Worker:
         after = sum((status(pid) or {}).get("VmRSS", 0) for pid in tree(self.p.pid))
         kind = next(iter(out)) if isinstance(out, dict) else "?"
         # The document as replied; the readers' own timing is not in it.
+        told = [x for x in (out.get("document") or {}).get("warnings", []) if x.startswith("picture OCR:")]
         sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()[:16]
-        return {"kind": kind, "secs": time.time() - started, "after": after, "sha": sha, "bytes": len(data)}
+        return {"kind": kind, "secs": time.time() - started, "after": after, "sha": sha, "bytes": len(data), "notes": f" [{len(told)} pictures with rows unread]" if told else ""}
 
     def close(self):
         self.s.stop = True
@@ -209,41 +211,84 @@ class Worker:
             self.p.kill()
 
 
-def compare(args, name, path):
-    """The file read by both builds, each in a fresh worker: peaks, times, and whether the
-    replies are the same bytes (once more when they are not: a reply may differ from itself)."""
+def compare(args, name, path, builds=("base", "prev", "new")):
+    """The file read by each build in a fresh worker: peak, time, and whether the reply is the
+    base build's, byte for byte."""
     got = []
-    for new in (False, True):
-        w = Worker(args, config(args), new=new)
-        r = w.parse(path)
+    for build in builds:
+        w = Worker(args, config(args), build=build)
+        got.append((build, w, w.parse(path)))
         w.close()
-        got.append((w.s, r))
-    same = got[0][1]["sha"] == got[1][1]["sha"]
-    note = "same" if same else "DIFFERENT"
-    if not same and got[0][1]["kind"] == got[1][1]["kind"]:
-        w = Worker(args, config(args))
-        note += " (the old build differs from itself too)" if w.parse(path)["sha"] != got[0][1]["sha"] else " (the old build gives its own reply again)"
-        w.close()
-    cells = [f"{x.peak // MB} MiB {r['secs']:.1f} s {r['kind']}" for x, r in got]
-    print(f"{name}\told {cells[0]}\tnew {cells[1]}\treply {note}", flush=True)
+    first = got[0][2]
+    cells = []
+    for build, w, r in got:
+        note = "" if build == builds[0] else (" same" if r["sha"] == first["sha"] else " DIFFERENT")
+        kind = "" if r["kind"] == "status" else " " + r["kind"]
+        cells.append(f"{build} {w.s.peak // MB} MiB {r['secs']:.1f} s {r['bytes']} b{kind}{r.get('notes', '')}{note}")
+    print(name + "\t" + "\t".join(cells), flush=True)
 
 
-def synthetic(folder):
-    """Ruled lines as an upload of its own, as a scanned page, and with words around them."""
-    from PIL import Image, ImageDraw
+def pptx(path, pictures):
+    from pptx import Presentation
+    from pptx.util import Inches
+    deck = Presentation()
+    for n, picture in enumerate(pictures, 1):
+        slide = deck.slides.add_slide(deck.slide_layouts[5])
+        slide.shapes.title.text = f"Slide {n} of the made up deck"
+        slide.shapes.add_picture(str(picture), Inches(1), Inches(2), Inches(7))
+    deck.save(path)
+    return path
+
+
+def docx(path, pictures):
+    from docx import Document
+    from docx.shared import Inches
+    text = Document()
+    for n, picture in enumerate(pictures, 1):
+        text.add_paragraph(f"Paragraph {n} of the made up report.")
+        text.add_picture(str(picture), Inches(6))
+    text.save(path)
+    return path
+
+
+def photos(folder, count, width, height):
+    """Made up photos: soft noise at several sizes, no two alike, no text."""
+    import numpy as np
+    from PIL import Image
     out = []
-    for words in (False, True):
-        page = Image.new("RGB", (1700, 2200), "white")
-        draw = ImageDraw.Draw(page)
-        for y in range(500, 1700, 24):
-            draw.rectangle((150, y, 1550, y + 3), fill="black")
-        if words:
-            for y in list(range(120, 460, 40)) + list(range(1760, 2080, 40)):
-                draw.text((150, y), "The quick brown fox jumps over the lazy dog near the river bank.", fill="black", font_size=28)
-        for ext in ("png", "pdf"):
-            path = Path(folder) / f"ruled{'_words' if words else ''}.{ext}"
-            page.save(path, resolution=200)
-            out.append(path)
+    for n in range(count):
+        rng = np.random.default_rng(n)
+        total = np.zeros((height, width, 3), np.float32)
+        for size, weight in ((6, 0.5), (24, 0.25), (96, 0.15), (384, 0.1)):
+            small = rng.integers(0, 256, (size * 3 // 4, size, 3), dtype=np.uint8)
+            total += weight * np.asarray(Image.fromarray(small).resize((width, height), Image.BICUBIC), np.float32)
+        out.append(Path(folder) / f"photo{n}.jpg")
+        Image.fromarray(total.clip(0, 255).astype(np.uint8)).save(out[-1], quality=90)
+    return out
+
+
+def made(args, folder):
+    """Decks of one hard picture each."""
+    from PIL import Image, ImageDraw
+    folder = Path(folder)
+    fixtures = Path(args.worker2_src) / "crates/contextual-worker/tests/fixtures"
+    table = Image.open(fixtures / "pictures/wide_table.png").convert("RGB")
+    mixed = table.copy()
+    draw = ImageDraw.Draw(mixed)
+    for row in range(12):
+        draw.rectangle((0, 40 + row * 48, 7999, 41 + row * 48), fill="black")
+    ruled = Image.new("RGB", (800, 600), "white")
+    draw = ImageDraw.Draw(ruled)
+    for y in range(18, 600, 20):
+        draw.rectangle((0, y, 799, y + 1), fill="black")
+    margins = Image.new("RGB", (800, 280), "white")
+    draw = ImageDraw.Draw(margins)
+    for y in range(18, 270, 20):
+        draw.rectangle((40, y, 759, y + 1), fill="black")
+    out = []
+    for name, picture in (("wide_table", table), ("table_and_rules", mixed), ("ruled", ruled), ("ruled_with_margins", margins)):
+        picture.save(folder / f"{name}.png")
+        out.append((name + ".pptx", pptx(folder / f"{name}.pptx", [folder / f"{name}.png"])))
     return out
 
 
@@ -342,9 +387,13 @@ def main():
     ap.add_argument("--target", default="")
     ap.add_argument("--worker2", default="")
     ap.add_argument("--lib2", default="")
+    ap.add_argument("--worker3", default="")
+    ap.add_argument("--lib3", default="")
+    ap.add_argument("--worker2_src", default="")
     ap.add_argument("--part", default="0/1")
     ap.add_argument("--files", nargs="*", default=[])
     args = ap.parse_args()
+    args.builds = {"base": (args.worker, args.lib), "prev": (args.worker3, args.lib3), "new": (args.worker2, args.lib2)}
     part, parts = (int(x) for x in args.part.split("/"))
     if args.mode in ("target", "pictures", "decks", "pool", "repeat"):
         order = decks(args)
@@ -355,48 +404,21 @@ def main():
             if sha.startswith(args.target) and args.target:
                 target, at = path, i - 1
     if args.mode == "target":
-        print(names[target], flush=True)
-        for name, over in VARIANTS:
-            w = Worker(args, config(args, over))
-            show(name, w, w.parse(target))
-            if name == "default":
-                print("    timeline: " + " ".join(f"{t}:{m}" for t, m in w.s.line[:240]))
-            w.close()
-        print("-- stacks while memory grows (every 256 MiB; the pauses change the times, not the memory)", flush=True)
-        w = Worker(args, config(args), 256 * MB)
-        show("traced", w, w.parse(target))
-        w.close()
-        print("-- the shard's decks before it, then it, in one warm worker", flush=True)
-        w = Worker(args, config(args))
+        compare(args, names[target], target)
+        print("-- the new build: the shard's decks, then the target three times, in one warm worker", flush=True)
+        w = Worker(args, config(args), build="new")
         first = next(i for i, (k, _) in enumerate(order) if k == order[at][0])
-        for _, path in order[first : at + 1]:
-            show(names[path], w, w.parse(path), path == target)
+        for path in [p for _, p in order[first : at + 1]] + [target, target]:
+            show(names[path], w, w.parse(path), False)
         w.close()
-        if args.worker2:
-            print("-- the new build: alone, then after the shard's decks in one warm worker", flush=True)
-            for name, over in VARIANTS[:1] + VARIANTS[2:3]:
-                w = Worker(args, config(args, over), new=True)
-                show(name, w, w.parse(target))
-                w.close()
-            w = Worker(args, config(args), new=True)
-            for _, path in order[first : at + 1]:
-                show(names[path], w, w.parse(path), path == target)
-            show("again", w, w.parse(target), False)
-            w.close()
-    elif args.mode == "repeat":
-        # What a warm worker keeps after each file: the target, and an ordinary deck, by turns.
-        plain = order[2][1]
-        for name, new, path, times in (("target, new", True, target, 12), ("deck 03, old", False, plain, 12), ("deck 03, new", True, plain, 12)):
-            w = Worker(args, config(args), new=new)
-            for i in range(times):
-                show(f"{name}, time {i + 1}", w, w.parse(path), False)
-            w.close()
-    elif args.mode == "pictures":
         with tempfile.TemporaryDirectory() as folder:
-            for name, path in without(target, folder):
-                w = Worker(args, config(args))
-                show(name, w, w.parse(path))
-                w.close()
+            for name, path in made(args, folder):
+                compare(args, name, path)
+    elif args.mode == "photos":
+        with tempfile.TemporaryDirectory() as folder:
+            pictures = photos(folder, 24, 4000, 3000)
+            compare(args, "photos.pptx, 24 photos 4000 x 3000", pptx(Path(folder) / "photos.pptx", pictures))
+            compare(args, "photos.docx, 24 photos 4000 x 3000", docx(Path(folder) / "photos.docx", pictures))
     elif args.mode == "decks":
         for _, path in order[part::parts]:
             compare(args, names[path], path)
@@ -407,11 +429,7 @@ def main():
         for n, path in files[part::parts]:
             # The source repository's own fixtures by number, the public corpus files by name.
             own = path.is_relative_to(Path(args.src).resolve())
-            compare(args, f"fixture {n}{path.suffix}" if own else path.name, path)
-        if part == 0:
-            with tempfile.TemporaryDirectory() as folder:
-                for path in synthetic(folder):
-                    compare(args, f"synthetic {path.name}", path)
+            compare(args, f"fixture {n}{path.suffix}" if own else path.name, path, ("base", "new"))
 
 
 main()

@@ -14,7 +14,43 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: 6769176869c4ada9a91195b24face11c2fab4c3d
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version && git rev-parse HEAD
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src, shared-key: deckmem-release, cache-on-failure: true }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Build
+        working-directory: src
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --release -p contextual-worker --bin contextual-worker
+          cp target/release/contextual-worker "$RUNNER_TEMP/bin/"
+          find target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp {} "$RUNNER_TEMP/bin/" \;
+          git rev-parse HEAD > "$RUNNER_TEMP/bin/commit.txt"
+          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/deckmem-new.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deckmem-new
+          path: ${{ runner.temp }}/deckmem-new.tgz.enc
+          retention-days: 7
   now:
+    needs: build
     name: now ${{ matrix.mode }} ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -22,7 +58,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: repeat, part: "0/1" }
+          - { mode: target, part: "0/1" }
+          - { mode: photos, part: "0/1" }
+          - { mode: decks, part: "0/5" }
+          - { mode: decks, part: "1/5" }
+          - { mode: decks, part: "2/5" }
+          - { mode: decks, part: "3/5" }
+          - { mode: decks, part: "4/5" }
+          - { mode: files, part: "0/8" }
+          - { mode: files, part: "1/8" }
+          - { mode: files, part: "2/8" }
+          - { mode: files, part: "3/8" }
+          - { mode: files, part: "4/8" }
+          - { mode: files, part: "5/8" }
+          - { mode: files, part: "6/8" }
+          - { mode: files, part: "7/8" }
     services:
       postgres:
         image: pgvector/pgvector:0.8.0-pg17
@@ -39,6 +89,14 @@ jobs:
           ssh-key: ${{ secrets.SRC_KEY }}
           persist-credentials: false
           path: src
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: 6769176869c4ada9a91195b24face11c2fab4c3d
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: new-src
+          sparse-checkout: crates/contextual-worker/tests/fixtures/pictures
       - uses: actions/checkout@v4
         with:
           repository: nithinkadari55/Contextual
@@ -74,10 +132,15 @@ jobs:
           rm -rf "$RUNNER_TEMP/dl"
           echo "binary commit $(cat "$RUNNER_TEMP/bin/commit.txt")"
           mkdir "$RUNNER_TEMP/new"
-          gh run download 51989843114 -R "$GITHUB_REPOSITORY" -n deckmem-new -D "$RUNNER_TEMP/dl"
+          gh run download "${{ github.run_id }}" -R "$GITHUB_REPOSITORY" -n deckmem-new -D "$RUNNER_TEMP/dl"
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP"/dl/*.enc | tar xzf - -C "$RUNNER_TEMP/new"
           rm -rf "$RUNNER_TEMP/dl"
           echo "new build commit $(cat "$RUNNER_TEMP/new/bin/commit.txt")"
+          mkdir "$RUNNER_TEMP/prev"
+          gh run download 51989843114 -R "$GITHUB_REPOSITORY" -n deckmem-new -D "$RUNNER_TEMP/dl"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP"/dl/*.enc | tar xzf - -C "$RUNNER_TEMP/prev"
+          rm -rf "$RUNNER_TEMP/dl"
+          echo "previous build commit $(cat "$RUNNER_TEMP/prev/bin/commit.txt")"
           if [ "${{ matrix.mode }}" != files ]; then
             gh run download 51973215716 -R "$GITHUB_REPOSITORY" -n evid-data -D "$RUNNER_TEMP/dl"
             mkdir -p "$RUNNER_TEMP/set"
@@ -89,7 +152,7 @@ jobs:
           fi
           (sudo apt-get update -q && sudo apt-get install -y -q gdb) > /dev/null 2>&1 || echo "::warning::no gdb"
           command -v gdb || true
-          pip install --quiet Pillow==10.4.0
+          pip install --quiet Pillow==10.4.0 numpy python-pptx==1.0.2 python-docx==1.1.2
           sudo sysctl -q kernel.yama.ptrace_scope=0
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | head -2
       - name: Measure
@@ -118,4 +181,4 @@ jobs:
             while IFS= read -r f; do files+=("$f"); done < <(find "$GITHUB_WORKSPACE"/src/crates/*/tests/fixtures -type f \( -name '*.pdf' -o -name '*.docx' -o -name '*.pptx' -o -name '*.xlsx' -o -name '*.png' \) | sort)
           fi
           "$py" -u ci/probe/mem.py "$MODE" --worker "$RUNNER_TEMP/bin/contextual-worker" --lib "$RUNNER_TEMP/bin" --src "$GITHUB_WORKSPACE/src" --eval "$GITHUB_WORKSPACE/tools" \
-            --models "$GITHUB_WORKSPACE/src/.models" --renderers "$RUNNER_TEMP/renderers" --set "$RUNNER_TEMP/set" --target 30c3c3bad21f --worker2 "$RUNNER_TEMP/new/bin/contextual-worker" --lib2 "$RUNNER_TEMP/new/bin" --part "${{ matrix.part }}" --files "${files[@]}"
+            --models "$GITHUB_WORKSPACE/src/.models" --renderers "$RUNNER_TEMP/renderers" --set "$RUNNER_TEMP/set" --target 30c3c3bad21f --worker2 "$RUNNER_TEMP/new/bin/contextual-worker" --lib2 "$RUNNER_TEMP/new/bin" --worker3 "$RUNNER_TEMP/prev/bin/contextual-worker" --lib3 "$RUNNER_TEMP/prev/bin" --worker2_src "$GITHUB_WORKSPACE/new-src" --part "${{ matrix.part }}" --files "${files[@]}"

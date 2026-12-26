@@ -316,7 +316,7 @@ def probe(root, logs):
         delete([flusho_fixture], "all")
         result["flusho_term_hidden"] = not search({"text": "marker999993"}, "all")
         with channel("ingest") as client:
-            client.command(f'POP {COLLECTION} all {oid(delete_fixture["id"])} "marker999992" LANG(none)', "RESULT")
+            client.command(f'POP {COLLECTION} all {oid(delete_fixture["id"])} "marker999992"', "RESULT")
         result["pop_term_hidden"] = not search({"text": "marker999992"}, "all")
         result["pop_before_consolidate"] = dictionary(delete_fixture, "all")
         settle()

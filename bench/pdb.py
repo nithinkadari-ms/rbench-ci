@@ -117,7 +117,7 @@ def main():
         w = lsn(); t = time.time(); one("DELETE FROM passages WHERE file >= 123 AND file < %s", 123 + k); hid = round(time.time() - t, 3); a = (count("marker000123"), count("marker000222")); s0 = seg_sum(); v = timed("VACUUM passages"); s1 = seg_sum()
         out[f"delete_{k}"] = {"hidden_s": hid, "marker123_222": a, "rows": one("SELECT count(*) FROM passages")[0], "index_before_vacuum": s0, "vacuum_s": v, "index_after_vacuum": s1, "wal_bytes": lsn() - w, "index_bytes": size("ix")}
     emit("delete", out)
-    word = "zqxwvkjcanaryplainwordthatmustvanishfromdisk0918273645"; base_row = json.loads(open(f"{data}/corpus.jsonl").readline()); w0 = lsn(); st = []
+    word = "zlpvbskchfptkqwfxkbjrlhqhdgzzsggbbjjhhmn"; base_row = json.loads(open(f"{data}/corpus.jsonl").readline()); w0 = lsn(); st = []
     def note(what, sec=None): st.append({"after": what, "seconds": sec, "found_by_search": count(word), "raw_heap": raw(word, "passages"), "raw_index": raw(word, "ix"), "index": seg_sum()})
     with connect() as c: c.execute("INSERT INTO passages SELECT 90000000 + g, 999998, 3, 'filler' || g || ' words around the special one' FROM generate_series(1, 3000) g"); c.execute("INSERT INTO passages VALUES (99999999, 999999, 3, %s)", (base_row["text"] + " " + word,))
     note("insert"); note("vacuum 0", timed("VACUUM passages")); note("delete", timed("DELETE FROM passages WHERE file = 999999"))
@@ -201,6 +201,28 @@ def vectors():
     emit("vec_build", {"kind": "pgvector hnsw halfvec", "seconds": b, "bytes": size("vh"), **p.out()}); half = "SELECT id FROM vecs WHERE ORDER BY v::halfvec(1024) <=> %s::halfvec(1024) LIMIT 150"
     for k in (150, 400): run(f"pgvector hnsw ef {k}", half, [f"SET hnsw.ef_search = {k}", "SET hnsw.iterative_scan = strict_order"])
 
+def crash():
+    start(); ready(); one("CREATE TABLE passages (id bigint PRIMARY KEY, file int, base int, body text)"); one("CREATE INDEX ON passages(file)"); fill(); one("CREATE INDEX ix ON passages USING paradedb (id, file, base, (body::pdb.whitespace))"); one("VACUUM ANALYZE passages")
+    new = [json.loads(l) for l in open(f"{data}/new_file.jsonl")]; n0 = one("SELECT count(*) FROM passages")[0]; runs = []; random.seed(int(sys.argv[3])); total = 0
+    check = lambda: [(r[0].split(": ")[1], (r[2] or "")[:260]) for r in rows("SELECT * FROM pdb.verify_index('ix', heapallindexed := true)") if not r[1]]
+    for k in range(30):
+        done = [-1]; stop = [False]
+        def writer():
+            f = 0
+            try:
+                with psycopg.connect(DSN) as c:
+                    while not stop[0]:
+                        with c.cursor() as cur: add(cur, [{**x, "id": 60_000_000 + k * 1_000_000 + f * 100 + i} for i, x in enumerate(new)], 30000 + k, f" crash{k:02d}x{f:05d}")
+                        c.commit(); done[0] = f; f += 1
+            except psycopg.Error: pass
+        th = threading.Thread(target=writer); th.start(); time.sleep(random.uniform(0.3, 3)); sh("docker kill -s KILL pdb"); stop[0] = True; th.join(); sh("docker start pdb"); connect().close()
+        lost = sum(count(f"crash{k:02d}x{f:05d}") != 40 for f in range(done[0] + 1)); half = count(f"crash{k:02d}x{done[0] + 1:05d}"); bad = check(); r = {"committed": done[0] + 1, "lost": lost, "unfinished_file_rows": half, "failed_checks": bad}
+        if bad:
+            tag = f"crash{k:02d}x{done[0] + 1:05d}"; r["wrong_rows"] = one("SELECT count(*) FROM (SELECT body FROM passages WHERE body ||| %s::text) t WHERE body NOT LIKE %s", tag, f"%{tag}%")[0]
+            one("VACUUM passages"); r["failed_after_vacuum"] = check()
+        total += done[0] + 1 + (half == 40); r["rows_ok"] = one("SELECT count(*) FROM passages")[0] == n0 + total * 40; runs.append(r)
+    emit("crash30", {"rounds": len(runs), "committed_files": sum(r["committed"] for r in runs), "lost_files": sum(r["lost"] for r in runs), "rounds_with_failed_check": [r for r in runs if r["failed_checks"]], "still_failed_after_vacuum": sum(bool(r.get("failed_after_vacuum")) for r in runs), "rows_ok": all(r["rows_ok"] for r in runs), "half_written": sorted({r["unfinished_file_rows"] for r in runs})})
+
 def standby():
     start("--network-alias pdb --network kbnet"); ready(); one("CREATE TABLE passages (id bigint PRIMARY KEY, file int, base int, body text)"); fill(); one("CREATE INDEX ix ON passages USING paradedb (id, file, base, (body::pdb.whitespace))")
     sh("docker exec pdb sh -c 'echo host replication all all trust >> $PGDATA/pg_hba.conf'"); one("SELECT pg_reload_conf()")
@@ -208,4 +230,4 @@ def standby():
     q = lambda s: (lambda r: (r.stdout + r.stderr).strip()[:700])(subprocess.run(["docker", "exec", "sb", "psql", "-U", "postgres", "-Atc", s], capture_output=True, text=True)); find = "SELECT count(*) FROM passages WHERE body ||| 'marker000123'"
     out = {"primary": count("marker000123"), "standby_in_recovery": q("SELECT pg_is_in_recovery()"), "standby_rows": q("SELECT count(*) FROM passages"), "standby_search": q(find)}; q("SELECT pg_promote()"); time.sleep(3)
     out["promoted_search"] = q(find); t = time.time(); out["reindex"] = q("REINDEX INDEX ix"); out["reindex_s"] = round(time.time() - t, 2); out["after_reindex"] = q(find); emit("standby", out)
-{"main": main, "vectors": vectors, "standby": standby}[step]()
+{"main": main, "vectors": vectors, "standby": standby, "crash": crash}[step]()

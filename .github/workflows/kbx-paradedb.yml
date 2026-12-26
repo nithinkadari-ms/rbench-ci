@@ -14,7 +14,8 @@ jobs:
       matrix:
         include:
           - { name: full, step: main, files: 10000 }
-          - { name: vectors, step: vectors, files: 0 }
+          - { name: crash7, step: crash, files: 10000, seed: 7 }
+          - { name: crash8, step: crash, files: 10000, seed: 8 }
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -29,7 +30,7 @@ jobs:
           if [ ${{ matrix.files }} = 0 ]; then python bench/vectors.py data; else python kit/gen.py data --files ${{ matrix.files }} && python kit/reference.py data; fi
       - run: |
           set -o pipefail
-          sudo $(which python) bench/pdb.py ${{ matrix.step }} data 2>&1 | tee log.txt
+          sudo $(which python) bench/pdb.py ${{ matrix.step }} data ${{ matrix.seed }} 2>&1 | tee log.txt
       - if: always()
         run: |
           python bench/collect.py log.txt out/result.json; docker logs pdb 2>&1 | tail -60; cp log.txt out/ || true

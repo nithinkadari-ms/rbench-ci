@@ -9,8 +9,9 @@ def schema():
     b = tantivy.SchemaBuilder()
     b.add_unsigned_field("id", stored=True, fast=True); b.add_unsigned_field("file", indexed=True); b.add_unsigned_field("base", indexed=True)
     b.add_text_field("text", tokenizer_name="whitespace", index_option="freq"); return b.build()
+SCHEMA = schema()
 def add(w, path):
-    for l in open(path): x = json.loads(l); w.add_document(tantivy.Document(id=x["id"], file=x["file"], base=x["base"], text=x["text"]))
+    for l in open(path): x = json.loads(l); w.add_document(tantivy.Document.from_dict(x, SCHEMA))
 def queries(index, q, based):
     s = index.schema; O = tantivy.Occur
     words = tantivy.Query.boolean_query([(O.Should, tantivy.Query.term_query(s, "text", w, "freq")) for w in q["text"].split()])
@@ -19,7 +20,7 @@ def queries(index, q, based):
     return tantivy.Query.boolean_query([(O.Must, words), (O.Must, tantivy.Query.const_score_query(inb, 0.0))])
 def main():
     if sys.argv[3:] == ["build"]:
-        shutil.rmtree(idx, ignore_errors=True); os.makedirs(idx); t = time.time(); i = tantivy.Index(schema(), path=idx); w = i.writer(256_000_000, 2)
+        shutil.rmtree(idx, ignore_errors=True); os.makedirs(idx); t = time.time(); i = tantivy.Index(SCHEMA, path=idx); w = i.writer(256_000_000, 2)
         add(w, f"{data}/corpus.jsonl"); w.commit(); w.wait_merging_threads(); i.reload()
         w = i.writer(64_000_000, 1); ids = [s for s in (i.searcher().segment_ids() if hasattr(i.searcher(), "segment_ids") else [])]
         print(json.dumps({"build_s": round(time.time() - t, 1), "build_peak_mb": round(peak()), "segments": i.searcher().num_segments,

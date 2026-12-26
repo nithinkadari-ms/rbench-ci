@@ -1,0 +1,244 @@
+name: deck-memory
+
+# Peak memory of the parse worker (branch deck-memory): sizes, times and step names only.
+on:
+  push:
+    branches: [deck-memory]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  now:
+    name: now ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [target, decks, pool, files]
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env: { POSTGRES_USER: contextual, POSTGRES_PASSWORD: contextual, POSTGRES_DB: contextual_evid }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U contextual -d contextual_evid" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: 4fc4b307c39e53230676711e8602872b413507a1
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: next/integration
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: tools
+          sparse-checkout: eval
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: e2e-models-${{ hashFiles('src/models/manifest.json') }}
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py > /dev/null && du -sh .models
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
+      - name: Inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          BIN_RUN: "51973215716"
+          BIN_NAME: evid-bin
+        run: |
+          set -euo pipefail
+          test -x "$RUNNER_TEMP/renderers/deckcraft-cli"
+          gh run download "$BIN_RUN" -R "$GITHUB_REPOSITORY" -n "$BIN_NAME" -D "$RUNNER_TEMP/dl"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP"/dl/*.enc | tar xzf - -C "$RUNNER_TEMP"
+          rm -rf "$RUNNER_TEMP/dl"
+          echo "binary commit $(cat "$RUNNER_TEMP/bin/commit.txt")"
+          if [ "${{ matrix.mode }}" != files ]; then
+            gh run download 51973215716 -R "$GITHUB_REPOSITORY" -n evid-data -D "$RUNNER_TEMP/dl"
+            mkdir -p "$RUNNER_TEMP/set"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/dl/evid-data.tgz.enc" | tar xzf - -C "$RUNNER_TEMP/set"
+            rm -rf "$RUNNER_TEMP/dl"
+          else
+            git clone --quiet --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
+            git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx tiff webp html epub; do printf 'tests/data/%s/sources ' "$f"; done)
+          fi
+          sudo apt-get install -y -q gdb > /dev/null
+          sudo sysctl -q kernel.yama.ptrace_scope=0
+          grep -m1 'model name' /proc/cpuinfo; nproc; free -m | head -2
+      - name: Measure
+        env:
+          EVID_PG_URL: postgres://contextual:contextual@localhost:5432/contextual_evid
+          MODE: ${{ matrix.mode }}
+          CONTEXTUAL__PROVIDERS__EMBEDDING__PROVIDER: fake
+          CONTEXTUAL__PROVIDERS__RERANK__PROVIDER: fake
+        run: |
+          set -euo pipefail
+          export PROBE_CONFIG="$RUNNER_TEMP/probe.toml"
+          py=python
+          if [ "$MODE" = pool ]; then
+            python -m venv "$RUNNER_TEMP/venv"; py="$RUNNER_TEMP/venv/bin/python"
+            "$RUNNER_TEMP/venv/bin/pip" install --quiet "$RUNNER_TEMP"/bin/wheels/*.whl
+            export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
+            printf '[limits]\nparse_timeout_secs = 3600\ningest_stale_secs = 7200\n[parser]\nmodels_dir = "%s"\n[storage]\npostgres_url_env = "EVID_PG_URL"\nblob_dir = "%s"\n[render]\ndocx_renderer = "%s"\npptx_renderer = "%s"\n' \
+              "$GITHUB_WORKSPACE/src/.models" "$RUNNER_TEMP/blobs" "$RUNNER_TEMP/renderers/wordcraft-cli" "$RUNNER_TEMP/renderers/deckcraft-cli" > "$PROBE_CONFIG"
+          fi
+          files=()
+          if [ "$MODE" = files ]; then
+            for d in pdf scanned docx pptx xlsx tiff webp html epub; do
+              while IFS= read -r f; do files+=("$f"); done < <(find "$RUNNER_TEMP/docling.rs/tests/data/$d/sources" -type f | sort | head -40)
+            done
+            while IFS= read -r f; do files+=("$f"); done < <(find "$GITHUB_WORKSPACE"/src/crates/*/tests/fixtures -type f \( -name '*.pdf' -o -name '*.docx' -o -name '*.pptx' -o -name '*.xlsx' -o -name '*.png' \) | sort)
+          fi
+          "$py" -u ci/probe/mem.py "$MODE" --worker "$RUNNER_TEMP/bin/contextual-worker" --lib "$RUNNER_TEMP/bin" --src "$GITHUB_WORKSPACE/src" --eval "$GITHUB_WORKSPACE/tools" \
+            --models "$GITHUB_WORKSPACE/src/.models" --renderers "$RUNNER_TEMP/renderers" --set "$RUNNER_TEMP/set" --target 30c3c3bad21f --files "${files[@]}"
+  build-cp7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: eec5887105114c02f66aad8831d46d2f0c6db762
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version && git rev-parse HEAD
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src, shared-key: deckmem-release, cache-on-failure: true }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Build
+        working-directory: src
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --release -p contextual-worker --bin contextual-worker
+          cp target/release/contextual-worker "$RUNNER_TEMP/bin/"
+          find target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp {} "$RUNNER_TEMP/bin/" \;
+          git rev-parse HEAD > "$RUNNER_TEMP/bin/commit.txt"
+          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/deckmem-cp7.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deckmem-cp7
+          path: ${{ runner.temp }}/deckmem-cp7.tgz.enc
+          retention-days: 7
+  cp7:
+    needs: build-cp7
+    name: cp7 ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [target]
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg17
+        env: { POSTGRES_USER: contextual, POSTGRES_PASSWORD: contextual, POSTGRES_DB: contextual_evid }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U contextual -d contextual_evid" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: eec5887105114c02f66aad8831d46d2f0c6db762
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: next/integration
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: tools
+          sparse-checkout: eval
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: e2e-models-${{ hashFiles('src/models/manifest.json') }}
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py > /dev/null && du -sh .models
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/renderers
+          key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4
+      - name: Inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          BIN_RUN: ${{ github.run_id }}
+          BIN_NAME: deckmem-cp7
+        run: |
+          set -euo pipefail
+          test -x "$RUNNER_TEMP/renderers/deckcraft-cli"
+          gh run download "$BIN_RUN" -R "$GITHUB_REPOSITORY" -n "$BIN_NAME" -D "$RUNNER_TEMP/dl"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP"/dl/*.enc | tar xzf - -C "$RUNNER_TEMP"
+          rm -rf "$RUNNER_TEMP/dl"
+          echo "binary commit $(cat "$RUNNER_TEMP/bin/commit.txt")"
+          if [ "${{ matrix.mode }}" != files ]; then
+            gh run download 51973215716 -R "$GITHUB_REPOSITORY" -n evid-data -D "$RUNNER_TEMP/dl"
+            mkdir -p "$RUNNER_TEMP/set"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/dl/evid-data.tgz.enc" | tar xzf - -C "$RUNNER_TEMP/set"
+            rm -rf "$RUNNER_TEMP/dl"
+          else
+            git clone --quiet --depth 1 --branch v2.84.0 --filter=blob:none --sparse https://github.com/docling-project/docling.rs.git "$RUNNER_TEMP/docling.rs"
+            git -C "$RUNNER_TEMP/docling.rs" sparse-checkout set $(for f in pdf scanned docx pptx xlsx tiff webp html epub; do printf 'tests/data/%s/sources ' "$f"; done)
+          fi
+          sudo apt-get install -y -q gdb > /dev/null
+          sudo sysctl -q kernel.yama.ptrace_scope=0
+          grep -m1 'model name' /proc/cpuinfo; nproc; free -m | head -2
+      - name: Measure
+        env:
+          EVID_PG_URL: postgres://contextual:contextual@localhost:5432/contextual_evid
+          MODE: ${{ matrix.mode }}
+          CONTEXTUAL__PROVIDERS__EMBEDDING__PROVIDER: fake
+          CONTEXTUAL__PROVIDERS__RERANK__PROVIDER: fake
+        run: |
+          set -euo pipefail
+          export PROBE_CONFIG="$RUNNER_TEMP/probe.toml"
+          py=python
+          if [ "$MODE" = pool ]; then
+            python -m venv "$RUNNER_TEMP/venv"; py="$RUNNER_TEMP/venv/bin/python"
+            "$RUNNER_TEMP/venv/bin/pip" install --quiet "$RUNNER_TEMP"/bin/wheels/*.whl
+            export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
+            printf '[limits]\nparse_timeout_secs = 3600\ningest_stale_secs = 7200\n[parser]\nmodels_dir = "%s"\n[storage]\npostgres_url_env = "EVID_PG_URL"\nblob_dir = "%s"\n[render]\ndocx_renderer = "%s"\npptx_renderer = "%s"\n' \
+              "$GITHUB_WORKSPACE/src/.models" "$RUNNER_TEMP/blobs" "$RUNNER_TEMP/renderers/wordcraft-cli" "$RUNNER_TEMP/renderers/deckcraft-cli" > "$PROBE_CONFIG"
+          fi
+          files=()
+          if [ "$MODE" = files ]; then
+            for d in pdf scanned docx pptx xlsx tiff webp html epub; do
+              while IFS= read -r f; do files+=("$f"); done < <(find "$RUNNER_TEMP/docling.rs/tests/data/$d/sources" -type f | sort | head -40)
+            done
+            while IFS= read -r f; do files+=("$f"); done < <(find "$GITHUB_WORKSPACE"/src/crates/*/tests/fixtures -type f \( -name '*.pdf' -o -name '*.docx' -o -name '*.pptx' -o -name '*.xlsx' -o -name '*.png' \) | sort)
+          fi
+          "$py" -u ci/probe/mem.py "$MODE" --worker "$RUNNER_TEMP/bin/contextual-worker" --lib "$RUNNER_TEMP/bin" --src "$GITHUB_WORKSPACE/src" --eval "$GITHUB_WORKSPACE/tools" \
+            --models "$GITHUB_WORKSPACE/src/.models" --renderers "$RUNNER_TEMP/renderers" --set "$RUNNER_TEMP/set" --target 30c3c3bad21f --files "${files[@]}"

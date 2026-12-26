@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nithinkadari55/Contextual
-          ref: 6769176869c4ada9a91195b24face11c2fab4c3d
+          ref: 478bd915851b698f47323229bbb93df70d2c5e80
           ssh-key: ${{ secrets.SRC_KEY }}
           persist-credentials: false
           path: src
@@ -59,7 +59,6 @@ jobs:
       matrix:
         include:
           - { mode: target, part: "0/1" }
-          - { mode: photos, part: "0/1" }
           - { mode: decks, part: "0/5" }
           - { mode: decks, part: "1/5" }
           - { mode: decks, part: "2/5" }
@@ -92,7 +91,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nithinkadari55/Contextual
-          ref: 6769176869c4ada9a91195b24face11c2fab4c3d
+          ref: 478bd915851b698f47323229bbb93df70d2c5e80
           ssh-key: ${{ secrets.SRC_KEY }}
           persist-credentials: false
           path: new-src

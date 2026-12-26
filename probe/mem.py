@@ -211,7 +211,7 @@ class Worker:
             self.p.kill()
 
 
-def compare(args, name, path, builds=("base", "prev", "new")):
+def compare(args, name, path, builds=("base", "new")):
     """The file read by each build in a fresh worker: peak, time, and whether the reply is the
     base build's, byte for byte."""
     got = []
@@ -411,6 +411,13 @@ def main():
         for path in [p for _, p in order[first : at + 1]] + [target, target]:
             show(names[path], w, w.parse(path), False)
         w.close()
+        print("-- the new build, each in a fresh worker: two lanes three times, then one lane", flush=True)
+        for sessions in (2, 2, 2, 1, 1):
+            w = Worker(args, config(args, [("parser.ocr_sessions", sessions)]), build="new")
+            show(f"{sessions} lanes", w, w.parse(target), False)
+            print("    timeline: " + " ".join(f"{t}:{m}" for t, m in w.s.line[:240]), flush=True)
+            show(f"{sessions} lanes, again", w, w.parse(target), False)
+            w.close()
         with tempfile.TemporaryDirectory() as folder:
             for name, path in made(args, folder):
                 compare(args, name, path)

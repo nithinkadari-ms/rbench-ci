@@ -7,6 +7,7 @@ from importlib.metadata import version
 data, out = sys.argv[2:4]; T.step = "lite"; T.res = {}; save = T.save; db = f"{out}/lite.db"; T.data, T.out = data, out
 import milvus_lite; procs = lambda: {**status(), "children": [status(p) for p in os.popen(f"pgrep -P {os.getpid()}").read().split() if os.path.exists(f"/proc/{p}")]}
 c = T.MilvusClient(db); save(version=version("milvus-lite"), pymilvus=version("pymilvus"), files=T.FILES)
+T.ANALYZER = {"tokenizer": "standard"}  # the only one that keeps plain words; codes become two words
 T.make(c, "p"); t = time.time(); n = T.insert(c, "p", lines(f"{data}/corpus.jsonl"), 1000); c.flush("p"); save(build_s=round(time.time() - t, 1), inserted=n, mem=procs())
 t = time.time(); c.load_collection("p"); ms, ids = T.search(c, "p", T.qs[0], False); save(first_search_s=round(time.time() - t, 2), docs=T.count(c), marker=T.mark(c, "marker000123"), mem_loaded=procs(), disk=disk(out))
 cap = min(500, int(120 / max(0.001, T.search(c, "p", T.qs[2], False)[0] / 1000 * 4))); cap = max(cap, 50); qs = T.qs[:cap]; answers = {}

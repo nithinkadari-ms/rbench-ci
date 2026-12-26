@@ -5,7 +5,7 @@ from meas import *
 from pymilvus import MilvusClient, DataType, Function, FunctionType
 step, data, out = sys.argv[1:4]; vol = os.path.abspath("vol"); IMG = "milvusdb/milvus:v3.0.8"; URI = "http://localhost:19530"
 qs = [json.loads(l) for l in open(f"{data}/queries.jsonl")]; FILES = json.load(open(f"{data}/meta.json"))["files"]; DOCS = FILES * 40
-res = {}
+res = {}; ANALYZER = {"tokenizer": "whitespace"}
 def save(**k): res.update(k); json.dump(res, open(f"{out}/part_{step}.json", "w")); print(json.dumps(k), flush=True)
 sh = lambda *a, **k: subprocess.run(a, capture_output=True, text=True, **k)
 def up(user="", memory=None, wait=300):
@@ -48,7 +48,7 @@ def make(c, name, partition_key=False, mmap=None, load=False):
     s = c.create_schema(auto_id=False, enable_dynamic_field=False); s.add_field("id", DataType.INT64, is_primary=True); s.add_field("file", DataType.INT32)
     if partition_key: s.add_field("base", DataType.INT64, is_partition_key=True)
     else: s.add_field("base", DataType.INT32)
-    s.add_field("text", DataType.VARCHAR, max_length=8000, enable_analyzer=True, analyzer_params={"tokenizer": "whitespace"}); s.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
+    s.add_field("text", DataType.VARCHAR, max_length=8000, enable_analyzer=True, analyzer_params=ANALYZER); s.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
     s.add_function(Function(name="bm25", input_field_names=["text"], output_field_names=["sparse"], function_type=FunctionType.BM25))
     x = c.prepare_index_params(); p = {"bm25_k1": 1.2, "bm25_b": 0.75}; e = {"mmap.enabled": "true"} if mmap else {}
     x.add_index("sparse", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25", params={**p, **e}); x.add_index("base", index_type="INVERTED"); x.add_index("file", index_type="INVERTED")
@@ -80,7 +80,7 @@ def mark(c, w, name="p"): return len(search(c, name, {"text": w}, False, level="
 segs = lambda c, name="p": [{k: getattr(s, k, None) if not isinstance(s, dict) else s.get(k) for k in ("segment_id", "num_rows", "state", "level")} for s in c.list_loaded_segments(name)]
 def tolerant(f, *a):
     try: return f(*a)
-    except Exception as e: return repr(e)[:300]
+    except Exception as e: return (str(e) or repr(e))[:300]
 text_of = lambda file: next(lines(f"{data}/corpus.jsonl", file * 40 + 1))["text"][:60]
 def measure(c, name, tag, callers=(1, 8, 25), rep=3):
     answers = {}
@@ -156,7 +156,7 @@ elif step == "fresh":
         except Exception: time.sleep(0.5)
     save(crash={"files_acknowledged": done, "healthy_s": s, "first_answer_after_healthy_s": ok, "docs": n, "docs_expected": [n0 + 40 * done, n0 + 40 * done + 40], "m123": mark(c, "marker000123"), "search_ids": len(search(c, "p", qs[1], False)[1])})
 elif step == "delete":
-    gc = "dataCoord:\n  gc:\n    interval: 10\n    dropTolerance: 10\n"; w = ["marker000123", text_of(123), "marker000222", text_of(222)]
+    gc = "dataCoord:\n  gc:\n    interval: 10\n    dropTolerance: 10\n    missingTolerance: 60\nrocksmq:\n  retentionTimeInMinutes: 1\n  compactionInterval: 60\n  timtickerInterval: 20\n"; w = ["marker000123", text_of(123), "marker000222", text_of(222)]
     s = up(); c = cl(); c.load_collection("p"); c.flush("p"); f0 = files(); base = {x for x in f0 if "insert_log" in x or "text_log" in x or "index" in x or "bm25" in x or "parquet" in x or "vx" in x}
     save(before={"docs": count(c), "m123": mark(c, w[0]), "m222": mark(c, w[2])}, raw_before=raw(vol, w, True), dirs=sorted({"/".join(x.replace(vol, "").split("/")[:4]) for x in f0})[:60], n_files=len(f0), sample=sorted(base)[:25], segments_before=tolerant(segs, c))
     for n in (1, 100):
@@ -171,11 +171,11 @@ elif step == "delete":
         time.sleep(0.5)
     save(compact={"id": str(j), "state": str(st), "seconds": round(time.time() - t, 2)}); time.sleep(60); settle(c, "p"); left = base & files(); save(default_settings_60s_after_compact={"old_files_left": len(left), "of": len(base)}, raw_60s=raw(vol, w, True), segments_after=tolerant(segs, c), disk_after=vdisk())
     s = up(gc); c = cl(); c.load_collection("p"); t = time.time(); hist = []
-    while time.time() - t < 420:
-        left = base & files(); hist.append([round(time.time() - t), len(left)])
-        if not left: break
-        time.sleep(5)
-    save(gc_10s_setting={"history": hist[::max(1, len(hist) // 12)] + hist[-1:], "left_sample": sorted(left)[:12]}, raw_after_gc=raw(vol, w, True), disk_gc=vdisk(), docs_after_gc=count(c), m300=mark(c, "marker000300") if FILES > 300 else None)
+    while time.time() - t < 900:
+        left = base & files(); hist.append([round(time.time() - t), len(left), len(raw(vol, w[:1], True)[w[0]])])
+        if not hist[-1][1] and not hist[-1][2]: break
+        time.sleep(10)
+    save(gc_10s_setting={"history": hist[::max(1, len(hist) // 12)] + hist[-1:], "left_sample": [x[-120:] for x in sorted(left)[:12]], "log": [l[-400:] for l in sh("docker", "logs", "mv").stdout.split("\n") + sh("docker", "logs", "mv").stderr.split("\n") if left and sorted(left)[0].split("/")[-2] in l and ("GC" in l or "gc" in l)][-6:]}, raw_after_gc=raw(vol, w, True), disk_gc=vdisk(), docs_after_gc=count(c), m300=mark(c, "marker000300") if FILES > 300 else None)
 elif step == "vectors":
     import numpy as np
     r = np.random.default_rng(7); N, D = 100_000, 1024; cen = r.standard_normal((1000, D), dtype=np.float32); v = cen[r.integers(0, 1000, N)] + 0.7 * r.standard_normal((N, D), dtype=np.float32); v /= np.linalg.norm(v, axis=1, keepdims=True)

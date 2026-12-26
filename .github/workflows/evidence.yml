@@ -66,7 +66,7 @@ on:
         required: false
         default: ""
         type: choice
-        options: ["", textcode-dev, textcode-sealed, slides-dev, slides-sealed]
+        options: ["", textcode-dev, textcode-sealed, slides-dev, slides-sealed, mixed-dev]
       zip_entries:
         description: "Zip baseline arm: upload every entry of a chat's .zip files as a file of its own"
         required: false
@@ -409,6 +409,10 @@ jobs:
           # Slide readings use the agent's endpoint (the engine appends /messages to a base ending in /v1).
           if [ "${CONTEXTUAL__SLIDE_READINGS__ENABLED:-}" = true ] && [ -n "$AGENT_BASE_URL" ]; then
             b="${AGENT_BASE_URL%/}"; export CONTEXTUAL__SLIDE_READINGS__BASE_URL="${b%/v1}/v1"
+          fi
+          # ... and the agent's key, unless engine_env names another variable.
+          if [ "${CONTEXTUAL__SLIDE_READINGS__ENABLED:-}" = true ]; then
+            export CONTEXTUAL__SLIDE_READINGS__API_KEY_ENV="${CONTEXTUAL__SLIDE_READINGS__API_KEY_ENV:-AGENT_API_KEY}"
           fi
           . "$RUNNER_TEMP/venv/bin/activate"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"

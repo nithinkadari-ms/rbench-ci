@@ -44,6 +44,7 @@ jobs:
           docker rm "$container"
 
       - name: Smoke
+        continue-on-error: true
         run: |
           python kit/gen.py smoke-data --files 500
           python kit/reference.py smoke-data

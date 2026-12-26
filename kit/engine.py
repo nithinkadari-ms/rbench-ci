@@ -17,7 +17,7 @@ PORT = 8108
 COLLECTION = "passages"
 KEY = "index-comparison-local"
 SETTINGS = {
-    "build": "Bazel optimized CPU binary from the reviewed commit",
+    "build": "official image typesense/typesense:31.0.rc31 (2026-12-16); source read at 107fca9 (2026-12-14)",
     "transport": "HTTP on loopback, persistent connection per client thread",
     "keyword_schema": "text string, file and base int32; numeric filters; '-' kept in codes",
     "keyword_query": "native text match; no prefix/typos/synonyms/split-join; both_sides:10 with drop_tokens_threshold=150",

@@ -429,12 +429,15 @@ jobs:
           fi
           if [ -n "$cores" ] && ls "$cores"/core.* >/dev/null 2>&1; then
             echo "core files: $(ls "$cores" | wc -l)"
-            command -v gdb >/dev/null || sudo apt-get install -y -qq gdb >/dev/null
+            # Which program crashed and by which signal; the stacks go into the encrypted log. A
+            # missing debugger must not fail a job whose tests passed.
+            for core in "$cores"/core.*; do echo "core: $(file -b "$core" | sed -nE "s/.*execfn: '([^']*)'.*/\1/p" | xargs -r basename) $(basename "$core")"; done
+            command -v gdb >/dev/null || { sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq gdb >/dev/null; } || echo "::warning::gdb could not be installed: no stacks for the core files"
             for core in "$cores"/core.*; do
               exe=$(file -b "$core" | sed -n "s/.*execfn: '\([^']*\)'.*/\1/p")
               {
                 echo "=== $core (executable: $exe)"
-                gdb -batch -ex "info threads" -ex "thread apply all bt 40" "$exe" "$core" 2>&1
+                gdb -batch -ex "info threads" -ex "thread apply all bt 40" "$exe" "$core" 2>&1 || true
               } >> "$OUT/logs/cores.txt"
               rm -f "$core"
             done

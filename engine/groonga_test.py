@@ -71,7 +71,7 @@ elif step == "delete":
         t = time.time(); db.cmd(f"delete --table Passages --filter 'file >= {first} && file <= {last}'") if n > 1 else db.cmd("delete --table Passages --filter 'file == 123'")
         gone = time.time() - t; c = {"docs": count(db), "m123": count(db, w[0]), "m222": count(db, w[2])}; t = time.time(); db.cmd("io_flush")
         save(**{f"delete_{n}_hidden_s": round(gone, 3), f"delete_{n}_flush_s": round(time.time() - t, 3), f"after_{n}": c, f"raw_after_{n}": raw(dbd, w)})
-    assert res["after_1"]["m123"] == 0 and res["after_100"] == {"docs": DOCS - 4000, "m123": 0, "m222": 0}
+    assert res["after_1"]["m123"] == 0 and res["after_100"] == {"docs": res["before"]["docs"] - 4000, "m123": 0, "m222": 0}
     t = time.time(); r = db.cmd("defrag"); db.cmd("io_flush"); save(defrag_s=round(time.time() - t, 2), defrag=str(r)[:200], raw_after_defrag=raw(dbd, w), disk_defrag=disk(dbd))
     t = time.time(); db.cmd("reindex Terms.idx"); db.cmd("io_flush"); save(reindex_s=round(time.time() - t, 2), raw_after_reindex=raw(dbd, w), docs_reindex=count(db))
     # what really rewrites everything in place: new text column, new word table, old ones removed
@@ -98,28 +98,34 @@ elif step == "writer":
 elif step == "crashload":
     db = DB(sys.argv[4], wal=int(sys.argv[5])); src = list(lines(f"{data}/corpus.jsonl", 0, 2000)); k = 0
     while True:
-        db.load("Passages", [dict(row(x), _key=x["id"] + 10_000_000 + 40 * k, file=20000 + k) for x in src[(k % 50) * 40:(k % 50) * 40 + 40]]); k += 1
+        db.load("Passages", [dict(row(x), _key=x["id"] % 40 + 10_000_000 + 40 * k, file=20000 + k) for x in src[(k % 50) * 40:(k % 50) * 40 + 40]]); k += 1
         with open(sys.argv[4] + ".done", "w") as f: f.write(str(k))
 elif step == "crashcheck":
-    p2, wal = sys.argv[4], int(sys.argv[5]); done = int(open(p2 + ".done").read()); r = {"wal": wal, "files_acknowledged": done}; t = time.time()
+    p2, wal, base, clear = sys.argv[4], int(sys.argv[5]), int(sys.argv[6]), sys.argv[7] == "1"; stage = lambda x: print("STAGE " + x, flush=True); done = int(open(p2 + ".done").read()); r = {"wal": wal, "files_acknowledged": done}; t = time.time()
     try:
-        db = DB(p2, wal=wal); r["open_s"] = round(time.time() - t, 2); r["docs"] = count(db); r["docs_expected"] = [DOCS + done * 40, DOCS + done * 40 + 40]
-        t = time.time(); r["m123"] = count(db, "marker000123"); ids = set(search(db, qs[1], False)[1]); r["search_ids"] = len(ids)
-        d = db.cmd("index_column_diff Terms idx", ok=False); r["index_diff_terms"] = len(d) if isinstance(d, list) else str(d)[:200]; r["diff_s"] = round(time.time() - t, 2)
+        db = DB(p2, wal=wal); r["open_s"] = round(time.time() - t, 2); stage("opened"); r["docs"] = count(db); r["docs_expected"] = [base + done * 40, base + done * 40 + 40]; stage("counted " + json.dumps(r))
+        if clear: r["lock_clear"] = str(db.cmd("lock_clear", ok=False))
+        t = time.time(); r["m123"] = count(db, "marker000123"); ids = set(search(db, qs[1], False)[1]); r["search_ids"] = len(ids); stage("searched"); r["last_ack_found"] = db.cmd(f"select Passages --filter '_key >= {10_000_000 + 40 * (done - 1)} && _key < {10_000_000 + 40 * done}' --limit 0 --cache no")[0][0][0]
+        d = db.cmd("index_column_diff Terms idx", ok=False); r["index_diff_terms"] = len(d) if isinstance(d, list) else str(d)[:200]; r["diff_s"] = round(time.time() - t, 2); stage("compared")
         rc, body = db.send('load --table Passages --values \'[{"_key":88888888,"file":88888,"base":0,"len":1,"text":"zzaftercrash"}]\''); r["write_after"] = [rc, body[:200]]; r["write_found"] = count(db, "zzaftercrash")
     except Exception as e: r["error"] = repr(e)[:300]
     log = open(p2 + ".log").read().split("\n") if os.path.exists(p2 + ".log") else []; r["log"] = [l[:200] for l in log if "|e|" in l or "|C|" in l or "|A|" in l or "|E|" in l or "|W|" in l or "lock" in l.lower() or "recover" in l][-6:]
     print("RESULT " + json.dumps(r), flush=True)
 elif step == "crash":
-    tries = []
+    tries = []; base = count(DB(path))
+    def check(p2, wal, clear, limit):
+        try:
+            o = subprocess.run([sys.executable, __file__, "crashcheck", data, out, p2, str(wal), str(base), clear], capture_output=True, text=True, timeout=limit); line = [l for l in o.stdout.split("\n") if l.startswith("RESULT ")]
+            return json.loads(line[0][7:]) if line else {"wal": wal, "died": o.returncode, "err": o.stderr[-400:], "stage": o.stdout[-300:]}
+        except subprocess.TimeoutExpired as e: return {"wal": wal, "hung": f"no end in {limit} s", "after_stage": (e.stdout or b"").decode()[-400:]}
     for wal in (0, 1):
-        for i in range(4):
+        for i in range(8 if wal == 0 else 5):
             d = f"{out}/crash"; shutil.rmtree(d, ignore_errors=True); subprocess.check_call(["cp", "-r", "--sparse=always", dbd, d]); p2 = f"{d}/db"
             c = subprocess.Popen([sys.executable, __file__, "crashload", data, out, p2, str(wal)], stderr=subprocess.PIPE, text=True); time.sleep(6 + i * 0.37)
             alive = c.poll() is None; c.send_signal(signal.SIGKILL); c.wait()
-            try: o = subprocess.run([sys.executable, __file__, "crashcheck", data, out, p2, str(wal)], capture_output=True, text=True, timeout=240); line = [l for l in o.stdout.split("\n") if l.startswith("RESULT ")]; r = json.loads(line[0][7:]) if line else {"wal": wal, "died": o.returncode, "err": o.stderr[-400:]}
-            except subprocess.TimeoutExpired: r = {"wal": wal, "hung": "no answer in 240 s"}
-            r["loader_alive_at_kill"] = alive; tries.append(r); save(crash=tries)
+            r = check(p2, wal, "0", 90)
+            if "hung" in r: r["after_lock_clear"] = check(p2, wal, "1", 90)
+            r["loader_alive_at_kill"] = alive; tries.append(r); res["crash"] = tries; json.dump(res, open(f"{out}/part_crash.json", "w")); print(json.dumps(r), flush=True)
     shutil.rmtree(f"{out}/crash", ignore_errors=True)
 elif step == "vectors":
     import ctypes as C, numpy as np

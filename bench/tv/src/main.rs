@@ -18,7 +18,7 @@ fn text_q(s: &Schema, q: &str) -> Box<dyn TQ> {
     let f = s.get_field("text").unwrap();
     Box::new(BooleanQuery::new(q.split_whitespace().map(|w| (Occur::Should, Box::new(TermQuery::new(Term::from_field_text(f, w), IndexRecordOption::WithFreqs)) as Box<dyn TQ>)).collect()))
 }
-fn searcher(ix: &Index, rd: &IndexReader) -> Search {
+fn searcher(ix: &Index, rd: &IndexReader) -> SearchFn {
     let (s, rd) = (ix.schema(), rd.clone());
     Arc::new(move |q, bases| {
         let mut query = text_q(&s, q);
@@ -84,8 +84,8 @@ fn main() {
         }
         "basesearch" => {
             let qs: Vec<Query> = queries(data).into_iter().filter(|q| q.bases.len() == 1).collect(); let t = Instant::now();
-            let fs: Vec<Search> = (0..20).map(|b| { let ix = Index::open_in_dir(format!("{dir}/{b}")).unwrap(); let rd = ix.reader().unwrap(); searcher(&ix, &rd) }).collect(); let o = secs(t); let m = mem();
-            let f: Search = Arc::new(move |q, b| fs[b.unwrap()[0] as usize](q, None)); load(&f, &qs, true, 1); let x = load(&f, &qs, true, 1); let y = load(&f, &qs, true, 8);
+            let fs: Vec<SearchFn> = (0..20).map(|b| { let ix = Index::open_in_dir(format!("{dir}/{b}")).unwrap(); let rd = ix.reader().unwrap(); searcher(&ix, &rd) }).collect(); let o = secs(t); let m = mem();
+            let f: SearchFn = Arc::new(move |q, b| fs[b.unwrap()[0] as usize](q, None)); load(&f, &qs, true, 1); let x = load(&f, &qs, true, 1); let y = load(&f, &qs, true, 8);
             emit("bases_search", json!({"open_all_s": o, "idle": m, "one": pct(&x.0), "eight": pct(&y.0), "qps8": y.1, "memory": mem()}));
         }
         "many" => {

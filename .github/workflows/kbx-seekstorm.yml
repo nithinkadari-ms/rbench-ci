@@ -20,7 +20,7 @@ jobs:
       - run: pip install --quiet numpy && nproc && lscpu | grep -E 'Model name|per core' && free -m | head -2 && rustc --version
       - name: Build
         run: |
-          cd bench && (time cargo build --release -p tv) 2>&1 | tail -4 && (time cargo build --release -p ss) 2>&1 | tail -4 && cargo build --release -p base 2>&1 | tail -1
+          cd bench && (time cargo build --release -p tv) 2>&1 | grep -v Compiling | tail -60 && (time cargo build --release -p ss) 2>&1 | grep -v Compiling | tail -60 && cargo build --release -p base 2>&1 | tail -1
           for x in base tv ss; do echo "RESULT size_$x {\"bytes\": $(stat -c %s target/release/$x), \"crates\": $(cargo tree -p $x -e normal --prefix none | sort -u | wc -l)}"; done | tee ../log.txt
           cargo tree -p ss -e normal --prefix none -f '{p} | {l}' | sort -u | awk -F'|' '{print $2}' | sort | uniq -c | sort -rn
           cp Cargo.lock ../Cargo.lock.used
@@ -61,7 +61,7 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: cd bench && cargo build --release -p ss 2>&1 | tail -3 && cp target/release/ss ..
+      - run: cd bench && cargo build --release -p ss 2>&1 | tail -40 && cp target/release/ss ..
       - run: |
           pip install --quiet numpy; chmod +x ss; mkdir v out; python bench/vectors.py v; ls -la v
           { for k in "none none 0" "none auto 1,2,4,8,16,32,0" "i8 auto 1,2,4,8,16,32,0" "turbo auto 4,8,16,32,0"; do set -- $k; ./ss vecbuild v vx $1 $2; ./ss vecsearch v vx $3 | sed "s/RESULT vecsearch/RESULT vecsearch_$1_$2/"; done; } 2>&1 | tee log.txt
@@ -79,7 +79,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: |
-          pip install --quiet numpy && cd bench && cargo build --release -p tv -p ss 2>&1 | tail -3 && for x in tv ss; do echo "RESULT win_size_$x {\"bytes\": $(stat -c %s target/release/$x.exe)}"; done | tee ../log.txt
+          pip install --quiet numpy && cd bench && cargo build --release -p tv -p ss 2>&1 | grep -v Compiling | tail -40 && for x in tv ss; do echo "RESULT win_size_$x {\"bytes\": $(stat -c %s target/release/$x.exe)}"; done | tee ../log.txt
       - run: |
           python kit/gen.py small --files 500 && python kit/reference.py small
           { for x in ss tv; do B=./bench/target/release/$x.exe; $B build small i_$x; $B search small i_$x a_$x.json search_$x; echo "RESULT quality_$x $(python kit/score.py small a_$x.json)"; $B delete small i_$x; $B fresh small i_$x; $B canary small c_$x; $B many small m_$x 20 1; done; } 2>&1 | tee -a log.txt

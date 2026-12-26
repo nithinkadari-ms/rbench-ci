@@ -25,7 +25,7 @@ fn request<'a>(q: &'a str, bases: Option<&[u64]>, k: usize, fresh: bool, count: 
     SearchRequest { query_string: q, length: k, query_type_default: QueryType::Union, result_type: if count { ResultType::TopkCount } else { ResultType::Topk }, include_uncommitted: fresh, return_documents: None,
         facet_filter: bases.map(|b| vec![FacetFilter::String16 { field: "base".into(), filter: b.iter().map(|x| x.to_string()).collect() }]).unwrap_or_default(), ..Default::default() }
 }
-fn searcher(ix: &IndexArc, fresh: bool) -> Search {
+fn searcher(ix: &IndexArc, fresh: bool) -> SearchFn {
     let (ix, h) = (ix.clone(), Handle::current());
     Arc::new(move |q, bases| h.block_on(ix.search(request(q, bases, 150, fresh, false))).results.iter().map(|r| r.doc_id as u64).collect())
 }
@@ -88,7 +88,7 @@ async fn main() {
         "basesearch" => {
             let qs: Vec<Query> = queries(&data).into_iter().filter(|q| q.bases.len() == 1).collect(); let t = Instant::now(); let mut fs = Vec::new();
             for b in 0..20 { fs.push(searcher(&open_index(Path::new(&format!("{dir}/{b}"))).await.unwrap(), false)); } let o = secs(t); let m = mem();
-            let f: Search = Arc::new(move |q, b| fs[b.unwrap()[0] as usize](q, None)); let v = blocking(move || { load(&f, &qs, true, 1); let x = load(&f, &qs, true, 1); let y = load(&f, &qs, true, 8); json!({"one": pct(&x.0), "eight": pct(&y.0), "qps8": y.1}) }).await;
+            let f: SearchFn = Arc::new(move |q, b| fs[b.unwrap()[0] as usize](q, None)); let v = blocking(move || { load(&f, &qs, true, 1); let x = load(&f, &qs, true, 1); let y = load(&f, &qs, true, 8); json!({"one": pct(&x.0), "eight": pct(&y.0), "qps8": y.1}) }).await;
             emit("bases_search", json!({"open_all_s": o, "idle": m, "result": v, "memory": mem()}));
         }
         "many" => {

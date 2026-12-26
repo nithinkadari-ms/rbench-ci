@@ -60,9 +60,9 @@ pub fn pct(ms: &[f64]) -> (f64, f64, f64) {
 }
 fn r(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
 
-pub type Search = Arc<dyn Fn(&str, Option<&[u64]>) -> Vec<u64> + Send + Sync>;
+pub type SearchFn = Arc<dyn Fn(&str, Option<&[u64]>) -> Vec<u64> + Send + Sync>;
 
-pub fn load(f: &Search, qs: &[Query], based: bool, callers: usize) -> (Vec<f64>, f64, BTreeMap<String, Vec<u64>>) {
+pub fn load(f: &SearchFn, qs: &[Query], based: bool, callers: usize) -> (Vec<f64>, f64, BTreeMap<String, Vec<u64>>) {
     let next = AtomicUsize::new(0); let out = Mutex::new((Vec::new(), BTreeMap::new())); let t = Instant::now();
     std::thread::scope(|s| for _ in 0..callers { s.spawn(|| loop {
         let k = next.fetch_add(1, SeqCst); if k >= qs.len() { break; }
@@ -71,7 +71,7 @@ pub fn load(f: &Search, qs: &[Query], based: bool, callers: usize) -> (Vec<f64>,
     }); });
     let secs = t.elapsed().as_secs_f64(); let o = out.into_inner().unwrap(); (o.0, qs.len() as f64 / secs, o.1)
 }
-pub fn bench(f: &Search, qs: &[Query], answers: &str) -> Value {
+pub fn bench(f: &SearchFn, qs: &[Query], answers: &str) -> Value {
     let mut res = serde_json::Map::new(); let mut ans = serde_json::Map::new();
     for (name, based) in [("all", false), ("based", true)] {
         load(f, &qs[..50], based, 1);
@@ -86,11 +86,11 @@ pub fn bench(f: &Search, qs: &[Query], answers: &str) -> Value {
     std::fs::write(answers, Value::Object(ans).to_string()).unwrap();
     res.insert("memory_after_search".into(), mem()); Value::Object(res)
 }
-pub fn cold(f: &Search, qs: &[Query]) -> Value {
+pub fn cold(f: &SearchFn, qs: &[Query]) -> Value {
     let (ms, _, _) = load(f, &qs[..50], false, 1); let p = pct(&ms); json!({"first50_p50": r(p.0), "first50_p95": r(p.1), "memory": mem()})
 }
 /// Runs `work` while 8 callers search; latency of the 3 s before, during and the 3 s after it.
-pub fn under_load(f: &Search, qs: &[Query], work: impl FnOnce() -> Value) -> Value {
+pub fn under_load(f: &SearchFn, qs: &[Query], work: impl FnOnce() -> Value) -> Value {
     let stop = AtomicBool::new(false); let phase = AtomicUsize::new(0); let lat = Mutex::new(vec![Vec::new(), Vec::new(), Vec::new()]); let mut out = Value::Null;
     std::thread::scope(|s| {
         for c in 0..8 { let (stop, phase, lat) = (&stop, &phase, &lat); s.spawn(move || { let mut k = c * 60; while !stop.load(SeqCst) {

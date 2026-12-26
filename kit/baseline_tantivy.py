@@ -47,10 +47,20 @@ def main():
     res["marker_before"] = [count("marker000123"), count("marker000222"), i.searcher().num_docs]
     for n in (1, 100):
         t = time.time(); w = i.writer(64_000_000, 1)
-        for f in range(123, 123 + n): w.delete_documents_by_term("file", f) if hasattr(w, "delete_documents_by_term") else w.delete_documents("file", f)
+        for f in range(123, 123 + n): w.delete_documents_by_query(tantivy.Query.term_query(i.schema, "file", f))
         w.commit(); i.reload(); res[f"delete_{n}_hidden_s"] = round(time.time() - t, 3); w.wait_merging_threads()
         i.reload(); res[f"after_delete_{n}"] = {"marker000123": count("marker000123"), "marker000222": count("marker000222"), "docs": i.searcher().num_docs,
                                                "segments": i.searcher().num_segments, "marker_bytes_on_disk": raw("000123")}
     t = time.time(); w = i.writer(64_000_000, 1); add(w, f"{data}/new_file.jsonl"); w.commit(); i.reload(); res["fresh_s"] = round(time.time() - t, 3); res["fresh_found"] = count("marker010000")
+    # Real removal: write a new index part of 50,000 passages without the file and drop the old one.
+    part = [json.loads(l) for l, _ in zip(open(f"{data}/corpus.jsonl"), range(50000))]
+    for name, rows in (("old", part), ("new", [x for x in part if x["file"] != 123])):
+        os.makedirs(f"{out}/{name}"); t = time.time(); j = tantivy.Index(SCHEMA, path=f"{out}/{name}"); w = j.writer(64_000_000, 1)
+        for x in rows: w.add_document(tantivy.Document.from_dict(x, SCHEMA))
+        w.commit(); w.wait_merging_threads(); j.reload(); took = time.time() - t
+        res[f"part_{name}"] = {"seconds": round(took, 3), "docs": j.searcher().num_docs, "segments": j.searcher().num_segments,
+                               "marker": j.searcher().search(tantivy.Query.term_query(SCHEMA, "text", "marker000123", "freq"), 150).count}
+    del j, w; t = time.time(); shutil.rmtree(f"{out}/old"); res["part_drop_s"] = round(time.time() - t, 4)
     print(json.dumps(res))
+    assert res["after_delete_1"]["marker000123"] == 0 and res["after_delete_100"]["marker000222"] == 0 and res["fresh_found"] == 4 and res["part_new"]["marker"] == 0
 main()

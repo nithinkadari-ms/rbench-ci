@@ -1,0 +1,40 @@
+name: kbx-paradedb
+on:
+  push:
+    branches: [kbx-paradedb]
+permissions:
+  contents: read
+concurrency:
+  group: kbx-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: smoke, step: main, files: 500 }
+          - { name: full, step: main, files: 10000 }
+          - { name: vectors, step: vectors, files: 0 }
+          - { name: standby, step: standby, files: 500 }
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: |
+          pip install --quiet numpy "psycopg[binary]" pgvector && nproc && free -m | head -2
+          docker pull -q paradedb/paradedb:0.28.4-pg17 && docker image inspect -f '{{index .RepoDigests 0}} {{.Size}}' paradedb/paradedb:0.28.4-pg17 && docker network create kbnet
+          mkdir -p data out
+          if [ ${{ matrix.files }} = 0 ]; then python bench/vectors.py data; else python kit/gen.py data --files ${{ matrix.files }} && python kit/reference.py data; fi
+      - run: |
+          set -o pipefail
+          sudo $(which python) bench/pdb.py ${{ matrix.step }} data 2>&1 | tee log.txt
+      - if: always()
+        run: |
+          python bench/collect.py log.txt out/result.json; docker logs pdb 2>&1 | tail -60; cp log.txt out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.name }}", path: out/, retention-days: 14 }

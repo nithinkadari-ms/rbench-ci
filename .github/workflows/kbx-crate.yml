@@ -1,0 +1,77 @@
+name: index comparison (CrateDB)
+on:
+  push:
+    branches: [kbx-crate]
+permissions:
+  contents: read
+concurrency:
+  group: kbx-crate
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Look for a published binary at the exact pin
+        id: binary
+        run: |
+          mkdir -p out
+          echo "KBX_DEADLINE=$(($(date +%s) + 53 * 60))" >> "$GITHUB_ENV"
+          python -m pip install 'numpy==2.2.6'
+          sudo sysctl -w vm.max_map_count=262144
+          bash kit/install-crate.sh binary
+          nproc
+          free -m
+      - uses: actions/setup-java@v4
+        if: steps.binary.outputs.matched != 'true'
+        with:
+          distribution: temurin
+          java-version: '27'
+      - name: Build the pinned commit when a matching binary is unavailable
+        if: steps.binary.outputs.matched != 'true'
+        timeout-minutes: 18
+        run: bash kit/install-crate.sh source
+      - name: Smoke, 500 files
+        id: smoke
+        run: |
+          python kit/gen.py data-smoke --files 500
+          python kit/reference.py data-smoke
+          timeout --kill-after=20s 8m python kit/compare.py data-smoke out/smoke
+      - name: Full, 10,000 files
+        id: full
+        timeout-minutes: 40
+        run: |
+          python kit/gen.py data
+          python kit/reference.py data
+          remaining=$((KBX_DEADLINE - $(date +%s)))
+          (( remaining > 0 ))
+          (( remaining <= 2220 )) || remaining=2220
+          timeout --kill-after=20s "${remaining}s" python kit/compare.py data out/full
+      - name: Collect results
+        if: always()
+        env:
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          FULL_OUTCOME: ${{ steps.full.outcome }}
+        run: python kit/collect_results.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: |
+            out/build-info.json
+            out/result.json
+            out/full/answers.json
+            out/full/partition-answers.json
+            out/full/engine.log
+            out/full/logs/*.log
+            out/smoke/engine.log
+            out/smoke/logs/*.log
+          retention-days: 14

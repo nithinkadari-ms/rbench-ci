@@ -36,6 +36,24 @@ def cg():
 def vdisk():
     d = {l.split("\t")[1].replace(vol, "") or "/": int(l.split("\t")[0]) for l in sh("sudo", "du", "-b", "--max-depth=2", vol).stdout.strip().split("\n") if "\t" in l}; return d
 def files(): return set(sh("sudo", "find", vol, "-type", "f", "-not", "-path", "*/etcd/*").stdout.split("\n")) - {""}
+def deep(word):
+    """files that hold the word once decoded: parquet read with pyarrow, the message log's tables read with sst_dump"""
+    import pyarrow.parquet as pq, io
+    hit = {"parquet_files": 0, "parquet_with_word": [], "log_tables": 0, "log_tables_with_word": [], "unread": 0}
+    sh("sudo", "chmod", "-R", "a+rX", vol)
+    for f in sorted(files()):
+        rel = f.replace(vol, "")
+        try:
+            if f.endswith(".sst"):
+                hit["log_tables"] += 1
+                if subprocess.run(f"sst_dump --file={f} --command=scan 2>/dev/null | grep -a -q -F {word}", shell=True).returncode == 0: hit["log_tables_with_word"].append(rel)
+            elif "/data/" in f:
+                b = open(f, "rb").read()
+                if b[:4] != b"PAR1": continue
+                hit["parquet_files"] += 1; t = pq.read_table(io.BytesIO(b))
+                if any(word in str(v) for c in t.columns if "string" in str(c.type) or "binary" in str(c.type) for v in (c.to_pylist() if "string" in str(c.type) else [])): hit["parquet_with_word"].append(rel[-90:])
+        except Exception as e: hit["unread"] += 1; hit["why"] = repr(e)[:150]
+    return hit
 def cl(): return MilvusClient(uri=URI, timeout=300)
 class Peak(threading.Thread):
     def __init__(s): super().__init__(daemon=True); s.m = {}; s.on = True; s.start()
@@ -112,7 +130,7 @@ elif step == "variants":
     took = time.time() - t; time.sleep(20); save(many_bases={"collections": done, "seconds": round(took, 1), "before": before, "after": mem(), "one_search_ms": round(search(c, "b0", {"text": "marker000000"}, False, level="Strong")[0], 1)})
     for k in range(done): c.drop_collection(f"b{k}")
     c.load_collection("p")
-elif step == "small":
+elif step in ("small", "smallmmap"):
     for m in ("512m", "1g", "2g", "4g"):
         s = up(memory=m, wait=120); r = {"healthy_s": s}
         if s:
@@ -158,7 +176,7 @@ elif step == "fresh":
 elif step == "delete":
     gc = "dataCoord:\n  gc:\n    interval: 10\n    dropTolerance: 10\n    missingTolerance: 60\nrocksmq:\n  retentionTimeInMinutes: 1\n  compactionInterval: 60\n  timtickerInterval: 20\n"; w = ["marker000123", text_of(123), "marker000222", text_of(222)]
     s = up(); c = cl(); c.load_collection("p"); c.flush("p"); f0 = files(); base = {x for x in f0 if "insert_log" in x or "text_log" in x or "index" in x or "bm25" in x or "parquet" in x or "vx" in x}
-    save(before={"docs": count(c), "m123": mark(c, w[0]), "m222": mark(c, w[2])}, raw_before=raw(vol, w, True), dirs=sorted({"/".join(x.replace(vol, "").split("/")[:4]) for x in f0})[:60], n_files=len(f0), sample=sorted(base)[:25], segments_before=tolerant(segs, c))
+    save(before={"docs": count(c), "m123": mark(c, w[0]), "m222": mark(c, w[2])}, raw_before=raw(vol, w, True), dirs=sorted({"/".join(x.replace(vol, "").split("/")[:4]) for x in f0})[:60], n_files=len(f0), sample=sorted(base)[:25], segments_before=tolerant(segs, c), decoded_before=deep(w[0]))
     for n in (1, 100):
         t = time.time(); d = c.delete("p", filter="file == 123" if n == 1 else f"file >= 124 && file <= 222"); cn = count(c); m = [mark(c, w[0]), mark(c, w[2])]; gone = time.time() - t
         save(**{f"delete_{n}": str(d)[:100], f"delete_{n}_hidden_s": round(gone, 3), f"after_{n}": {"docs": cn, "m123": m[0], "m222": m[1]}})
@@ -169,13 +187,13 @@ elif step == "delete":
         st = c.get_compaction_state(j) if j and j > 0 else "none"
         if st in ("Completed", "none"): break
         time.sleep(0.5)
-    save(compact={"id": str(j), "state": str(st), "seconds": round(time.time() - t, 2)}); time.sleep(60); settle(c, "p"); left = base & files(); save(default_settings_60s_after_compact={"old_files_left": len(left), "of": len(base)}, raw_60s=raw(vol, w, True), segments_after=tolerant(segs, c), disk_after=vdisk())
+    save(compact={"id": str(j), "state": str(st), "seconds": round(time.time() - t, 2)}); time.sleep(60); settle(c, "p"); left = base & files(); save(default_settings_60s_after_compact={"old_files_left": len(left), "of": len(base)}, raw_60s=raw(vol, w, True), decoded_60s=deep(w[0]), segments_after=tolerant(segs, c), disk_after=vdisk())
     s = up(gc); c = cl(); c.load_collection("p"); t = time.time(); hist = []
     while time.time() - t < 900:
-        left = base & files(); hist.append([round(time.time() - t), len(left), len(raw(vol, w[:1], True)[w[0]])])
-        if not hist[-1][1] and not hist[-1][2]: break
-        time.sleep(10)
-    save(gc_10s_setting={"history": hist[::max(1, len(hist) // 12)] + hist[-1:], "left_sample": [x[-120:] for x in sorted(left)[:12]], "log": [l[-400:] for l in sh("docker", "logs", "mv").stdout.split("\n") + sh("docker", "logs", "mv").stderr.split("\n") if left and sorted(left)[0].split("/")[-2] in l and ("GC" in l or "gc" in l)][-6:]}, raw_after_gc=raw(vol, w, True), disk_gc=vdisk(), docs_after_gc=count(c), m300=mark(c, "marker000300") if FILES > 300 else None)
+        left = base & files(); x = deep(w[0]); hist.append([round(time.time() - t), len(left), len(x["parquet_with_word"]), len(x["log_tables_with_word"])])
+        if not any(hist[-1][1:]): break
+        time.sleep(15)
+    save(gc_10s_setting={"history": hist[::max(1, len(hist) // 12)] + hist[-1:], "left_sample": [x[-120:] for x in sorted(left)[:12]], "log": [l[-400:] for l in sh("docker", "logs", "mv").stdout.split("\n") + sh("docker", "logs", "mv").stderr.split("\n") if left and sorted(left)[0].split("/")[-2] in l and ("GC" in l or "gc" in l)][-6:]}, raw_after_gc=raw(vol, w, True), decoded_after_gc=deep(w[0]), disk_gc=vdisk(), docs_after_gc=count(c), m300=mark(c, "marker000300") if FILES > 300 else None)
 elif step == "vectors":
     import numpy as np
     r = np.random.default_rng(7); N, D = 100_000, 1024; cen = r.standard_normal((1000, D), dtype=np.float32); v = cen[r.integers(0, 1000, N)] + 0.7 * r.standard_normal((N, D), dtype=np.float32); v /= np.linalg.norm(v, axis=1, keepdims=True)

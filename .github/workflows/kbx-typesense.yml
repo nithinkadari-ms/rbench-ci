@@ -1,0 +1,65 @@
+name: index comparison
+on:
+  push:
+    branches: [kbx-typesense]
+permissions:
+  contents: read
+concurrency:
+  group: index-comparison-typesense
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      OPENBLAS_NUM_THREADS: "4"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Initialize result
+        run: python kit/bench.py init smoke-data out
+      - name: Install kit dependency
+        run: python -m pip install numpy==2.2.6
+      - uses: actions/checkout@v4
+        with:
+          repository: typesense/typesense
+          ref: 107fca9068542f5abc12c524b359c4a9d7389b1a
+          path: _upstream
+          persist-credentials: false
+      - name: Build pinned Typesense
+        run: |
+          test "$(git -C _upstream rev-parse HEAD)" = 107fca9068542f5abc12c524b359c4a9d7389b1a
+          docker build --file "$GITHUB_WORKSPACE/kit/Typesense.Dockerfile" --tag index-comparison _upstream
+          mkdir -p dist
+          container=$(docker create index-comparison)
+          docker cp "$container:/opt/server" dist/server
+          docker rm "$container"
+
+      - name: Smoke
+        run: |
+          python kit/gen.py smoke-data --files 500
+          python kit/reference.py smoke-data
+          python kit/bench.py smoke smoke-data out
+      - name: Full
+        run: |
+          python kit/gen.py full-data
+          python kit/reference.py full-data
+          python kit/bench.py full full-data out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: |
+            out/result.json
+            out/*answers.json
+            out/*-logs/*.log
+          if-no-files-found: error
+          retention-days: 14

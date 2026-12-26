@@ -12,9 +12,10 @@ def save(**k):
     res.update(k); json.dump(res, open(f"{out}/part_{step}.json", "w")); print(json.dumps(k), flush=True)
 def row(x): return {"_key": x["id"], "file": x["file"], "base": x["base"], "len": len(x["text"].split()), "text": x["text"]}
 SCORER = "scorer_bm25"
+SORT = "-_score,_key"
 def search(db, q, based, scorer=None, limit=150):
     t = time.perf_counter(); f = " --filter '" + " || ".join(f"base == {b}" for b in q["bases"]) + "'" if based else ""
-    r = db.cmd(f"select Passages --match_columns '{scorer or SCORER}(text)' --query '{' OR '.join(q['text'].split())}'{f} --sort_keys -_score,_key --output_columns _key --limit {limit} --cache no")
+    r = db.cmd(f"select Passages --match_columns '{(scorer or SCORER) + '(text)' if (scorer or SCORER) != 'plain' else 'text'}' --query '{' OR '.join(q['text'].split())}'{f} --sort_keys {SORT} --output_columns _key --limit {limit} --cache no")
     ids = [x[0] for x in r[0][2:]]
     return (time.perf_counter() - t) * 1000, ids
 def count(db, word=None):
@@ -63,6 +64,15 @@ elif step in ("cold", "small"):
         cg = "/sys/fs/cgroup" + open("/proc/self/cgroup").read().strip().split("::")[-1]
         r, a = steps(lambda q, b: search(db, q, b), qs, "small512_all", False, (1, 8), 3)
         save(small_open_s=o, limit=ok(cg + "/memory.max"), cg_peak=ok(cg + "/memory.peak"), small_docs=count(db), small_mem=status(), **r)
+elif step == "why":
+    db = DB(path); n = {q["id"]: db.cmd(f"select Passages --match_columns text --query '{' OR '.join(q['text'].split())}' --limit 0 --cache no")[0][0][0] for q in qs}
+    for SCORER, SORT in (("scorer_bm25", "-_score,_key"), ("scorer_bm25", "-_score"), ("plain", "-_score"), ("plain", "_id")):
+        got = [(q, search(db, q, False)[0]) for q in qs[:50] + qs][50:]; k = {}
+        for q, ms in got: k.setdefault(q["kind"], []).append(ms)
+        save(**{f"{SCORER} {SORT}": {"all": [round(x, 2) for x in pct([m for _, m in got])], **{a: [round(pct(b)[0], 2), round(pct(b)[1], 2)] for a, b in k.items()}}})
+    k = {}
+    for q in qs: k.setdefault(q["kind"], []).append(n[q["id"]])
+    save(matches={a: [sorted(b)[len(b) // 2], max(b)] for a, b in k.items()})
 elif step == "delete":
     db = DB(path); w = ["marker000123", text_of(123), "marker000222", text_of(222)]
     save(before={"docs": count(db), "m123": count(db, w[0]), "m222": count(db, w[2])}, raw_before=raw(dbd, w), disk_before=disk(dbd))

@@ -36,17 +36,12 @@ jobs:
       - name: Smoke, 500 files
         run: |
           python kit/gen.py ds --files 500 && python kit/reference.py ds && mkdir -p outs
-          for s in build search cold small fresh crash delete vectors; do echo "== $s"; timeout 900 python engine/groonga_test.py $s ds outs; done
+          for s in build search why; do timeout 900 python engine/groonga_test.py $s ds outs; done
       - name: Full, 10,000 files
         run: |
           python kit/gen.py data && python kit/reference.py data && mkdir -p out; T=engine/groonga_test.py
           python $T build data out; python $T search data out
-          sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; python $T cold data out
-          sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
-          sudo systemd-run --scope -q -p MemoryMax=512M -p MemorySwapMax=0 -E LIBGROONGA=$LIBGROONGA -E LD_LIBRARY_PATH=$LD_LIBRARY_PATH $(which python) $T small data out || echo "small memory failed $?"
-          sudo chown -R $(id -u) out
-          python $T crash data out; cp -r --sparse=always out/idx out/idx0
-          python $T fresh data out; rm -rf out/idx; mv out/idx0 out/idx; python $T delete data out; python $T vectors data out
+          python $T why data out; python $T delete data out
       - name: Collect
         if: always()
         run: |

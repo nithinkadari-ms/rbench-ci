@@ -194,6 +194,24 @@ elif step == "delete":
         if not any(hist[-1][1:]): break
         time.sleep(15)
     save(gc_10s_setting={"history": hist[::max(1, len(hist) // 12)] + hist[-1:], "left_sample": [x[-120:] for x in sorted(left)[:12]], "log": [l[-400:] for l in sh("docker", "logs", "mv").stdout.split("\n") + sh("docker", "logs", "mv").stderr.split("\n") if left and sorted(left)[0].split("/")[-2] in l and ("GC" in l or "gc" in l)][-6:]}, raw_after_gc=raw(vol, w, True), decoded_after_gc=deep(w[0]), disk_gc=vdisk(), docs_after_gc=count(c), m300=mark(c, "marker000300") if FILES > 300 else None)
+elif step == "delete2":
+    # the order the code needs: turn the delete records into per-segment ones first, then rewrite the segments; short retention everywhere
+    s = up("dataCoord:\n  gc:\n    interval: 10\n    dropTolerance: 10\n    missingTolerance: 60\nrocksmq:\n  retentionTimeInMinutes: 1\n  compactionInterval: 60\n  timtickerInterval: 20\n"); c = cl(); c.load_collection("p"); w = "marker000123"
+    save(before={"docs": count(c), "m123": mark(c, w)}, decoded_before=deep(w)); t0 = time.time(); el = lambda: round(time.time() - t0, 1)
+    c.delete("p", filter="file == 123"); m = mark(c, w); save(hidden_s=el(), after={"docs": count(c), "m123": m}); c.flush("p"); save(flushed_s=el())
+    def job(**k):
+        j = c.compact("p", **k); st = "none"
+        while j and j > 0 and el() < 1500:
+            st = c.get_compaction_state(j)
+            if st == "Completed": break
+            time.sleep(0.5)
+        return [str(j), str(st), el()]
+    save(l0=job(is_l0=True)); save(segments_l0=tolerant(segs, c)); save(rewrite=job()); hist = []
+    while el() < 1500:
+        x = deep(w); cache = [f for f in raw(vol, [w], True)[w] if "sst" not in f]; hist.append([el(), len(x["parquet_with_word"]), len(x["log_tables_with_word"]), len(cache)]); save(history_s_data_log_cache=hist)
+        if not any(hist[-1][1:]): break
+        time.sleep(20)
+    save(segments_end=tolerant(segs, c), decoded_end=deep(w), docs_end=count(c), m300=mark(c, "marker000300"))
 elif step == "vectors":
     import numpy as np
     r = np.random.default_rng(7); N, D = 100_000, 1024; cen = r.standard_normal((1000, D), dtype=np.float32); v = cen[r.integers(0, 1000, N)] + 0.7 * r.standard_normal((N, D), dtype=np.float32); v /= np.linalg.norm(v, axis=1, keepdims=True)

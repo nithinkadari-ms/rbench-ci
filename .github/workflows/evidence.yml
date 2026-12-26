@@ -67,6 +67,11 @@ on:
         default: ""
         type: choice
         options: ["", textcode-dev, textcode-sealed, slides-dev, slides-sealed]
+      zip_entries:
+        description: "Zip baseline arm: upload every entry of a chat's .zip files as a file of its own"
+        required: false
+        default: false
+        type: boolean
       grade_runs:
         description: "Grade the evid-run-* artifacts of these earlier runs too, space-separated (with select = grade: only these)"
         required: false
@@ -396,7 +401,7 @@ jobs:
           if [ -n "$LOCAL_PROVIDERS" ]; then export COHERE_API_KEY=local-standin; fi
           python src/eval/evidence/run_evidence.py --worker "$RUNNER_TEMP/bin/contextual-worker" --config "$RUNNER_TEMP/evid.toml" \
             --set "$EVID" --out "$RUNNER_TEMP/out" --spend-cap "${{ needs.plan.outputs.cap }}" --select "${{ inputs.select == 'regression' && 'all' || inputs.select }}" \
-            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --threads 3 ${{ inputs.select == 'regression' && '--cases src/eval/regression/cases.jsonl' || '' }}
+            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --threads 3 ${{ inputs.select == 'regression' && '--cases src/eval/regression/cases.jsonl' || '' }} ${{ inputs.zip_entries && '--zip-entries' || '' }}
       - name: Local model stand-in summary
         if: always() && steps.providers.outputs.mode == 'local'
         run: |

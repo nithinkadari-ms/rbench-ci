@@ -1,0 +1,83 @@
+name: kbx-milvus-ideas
+on:
+  push:
+    branches: [kbx-milvus-ideas]
+permissions:
+  contents: read
+concurrency:
+  group: kbx-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cargo build --release --manifest-path probe/Cargo.toml 2>&1 | tail -60 && test -x probe/target/release/probe
+      - uses: actions/upload-artifact@v4
+        with: { name: probe, path: probe/target/release/probe, retention-days: 7 }
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: exact-kit, step: kit }
+          - { name: exact-fiqa, step: beir, arg: fiqa }
+          - { name: exact-scifact, step: beir, arg: scifact }
+          - { name: exact-nfcorpus, step: beir, arg: nfcorpus }
+          - { name: exact-quora, step: beir, arg: quora }
+          - { name: vec-100k, step: vec, arg: 100000 }
+          - { name: vec-400k, step: vec, arg: 400000 }
+          - { name: grep, step: grep }
+          - { name: lang-ar, step: lang, arg: ar }
+          - { name: lang-de, step: lang, arg: de }
+          - { name: lang-en, step: lang, arg: en }
+          - { name: lang-es, step: lang, arg: es }
+          - { name: lang-fi, step: lang, arg: fi }
+          - { name: lang-fr, step: lang, arg: fr }
+          - { name: lang-hi, step: lang, arg: hi }
+          - { name: lang-ja, step: lang, arg: ja }
+          - { name: lang-ru, step: lang, arg: ru }
+          - { name: lang-th, step: lang, arg: th }
+          - { name: lang-zh, step: lang, arg: zh }
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v4
+        with: { name: probe, path: bin }
+      - run: chmod +x bin/probe && mkdir -p out && nproc && free -m | head -2 && lscpu | grep -E "Model name|L3" && (grep -o -w -E "avx512f|avx512_vnni|f16c" /proc/cpuinfo | sort -u | tr '\n' ' ')
+      - if: matrix.step == 'kit'
+        run: |
+          set -o pipefail; pip install -q numpy
+          python kit/gen.py d && python kit/reference.py d
+          bin/probe exact d kit | tee out/r.txt; bin/probe shared d kit | tee -a out/r.txt
+      - if: matrix.step == 'beir'
+        run: |
+          set -o pipefail; pip install -q snowballstemmer
+          python py/beir.py ${{ matrix.arg }} d
+          bin/probe exact d ${{ matrix.arg }} | tee out/r.txt; bin/probe shared d ${{ matrix.arg }} | tee -a out/r.txt
+      - if: matrix.step == 'grep'
+        run: |
+          set -o pipefail; pip install -q pandas pyarrow
+          python py/wiki.py d 400000 && bin/probe grep d | tee out/r.txt
+      - if: matrix.step == 'vec'
+        run: |
+          set -o pipefail; pip install -q numpy pyarrow "psycopg[binary]"
+          docker run -d --name pg --shm-size=5g -e POSTGRES_PASSWORD=x -p 5432:5432 pgvector/pgvector:pg17 -c shared_buffers=4GB -c max_parallel_workers=4 -c max_worker_processes=8 -c work_mem=64MB -c jit=off
+          python py/dbp.py d ${{ matrix.arg }}; ls -la d; df -h / | tail -1
+          bin/probe vec d 1536 | tee out/r.txt; python py/pg.py d 1536 | tee -a out/r.txt
+      - if: matrix.step == 'lang'
+        run: |
+          set -o pipefail; pip install -q pandas pyarrow && pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers
+          python py/multi.py ${{ matrix.arg }} d 40000
+          bin/probe lang d ${{ matrix.arg }} d/runs.json | tee out/r.txt
+          python py/fuse.py d ${{ matrix.arg }} 200 | tee -a out/r.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "r-${{ matrix.name }}", path: out/, retention-days: 14 }

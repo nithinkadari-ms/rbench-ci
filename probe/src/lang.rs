@@ -288,8 +288,41 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Which question words are said to be in no file of a small chat (the judged passages of the question and 60 others),
-/// with the English or the language's own stemmer, with and without the language's own stop words.
+const ASKING: [(&str, &str); 5] = [
+    ("de", "wer wem wen wessen was wann wo woher wohin warum wieso weshalb wie wieviel wieviele welche welcher welches welchen welchem wozu womit wofür"),
+    ("es", "quién quiénes qué cuál cuáles cuándo dónde adónde cómo cuánto cuánta cuántos cuántas"),
+    ("fr", "qui que quoi quand où comment pourquoi combien quel quelle quels quelles lequel laquelle"),
+    ("ru", "кто кого кому кем что чего чему чем когда где куда откуда как почему зачем сколько какой какая какое какие каком какую каких чей чья"),
+    ("fi", "kuka kenen ketä ketkä mikä minkä mitä mitkä milloin missä mistä mihin miten kuinka miksi paljonko monta montako kumpi onko oliko"),
+];
+
+/// A question's content words: runs of letters, digits and marks; with `dictionary`, a run in a script without spaces is
+/// cut into dictionary words first.
+fn asked_words(query: &str, stop: &HashSet<String>, dictionary: bool) -> Vec<String> {
+    let mark = unicode_normalization::char::is_combining_mark;
+    let mut out: Vec<String> = Vec::new();
+    for run in query.split(|c: char| !(c.is_alphanumeric() || mark(c))) {
+        let run = run.to_lowercase();
+        let mut pieces: Vec<String> = Vec::new();
+        if dictionary && run.chars().any(unspaced) {
+            let mut from = 0;
+            for at in icu_segmenter::WordSegmenter::new_auto(Default::default()).segment_str(&run) {
+                pieces.push(run[from..at].to_string());
+                from = at;
+            }
+        } else {
+            pieces.push(run);
+        }
+        for w in pieces {
+            let n = w.chars().count();
+            if (n >= 3 || (n >= 2 && w.chars().any(unspaced))) && !stop.contains(&w) && !out.contains(&w) { out.push(w) }
+        }
+    }
+    out
+}
+
+/// A small chat (a question's judged passages and 60 others): how often the engine says "no file contains <word>", and how
+/// often more than a quarter of the question's words count as absent, though the answer is in the files.
 pub fn chat(dir: &str, lang: &str) -> anyhow::Result<()> {
     use tantivy::tokenizer::{Language, StopWordFilter};
     let docs = crate::read(&format!("{dir}/corpus.jsonl"))?;
@@ -301,35 +334,40 @@ pub fn chat(dir: &str, lang: &str) -> anyhow::Result<()> {
         english: Stemmer::create(Algorithm::English),
         own: algorithm(lang).map(Stemmer::create),
     };
+    let english: HashSet<String> = STOP.split(' ').map(String::from).collect();
     let list = match lang {
         "de" => Some(Language::German), "es" => Some(Language::Spanish), "fi" => Some(Language::Finnish), "fr" => Some(Language::French),
-        "ru" => Some(Language::Russian), "en" => Some(Language::English), _ => None,
+        "ru" => Some(Language::Russian), _ => None,
     }.and_then(StopWordFilter::new);
-    let mut stop = list.map(|f| TextAnalyzer::builder(WhitespaceTokenizer::default()).filter(f).build());
-    let mut left: HashMap<String, usize> = HashMap::new();
-    let mut saved: HashMap<String, usize> = HashMap::new();
-    let (mut words, mut absent, mut low) = (0usize, [0usize; 4], [0usize; 4]);
+    let mut full = english.clone();
+    if let Some(f) = list {
+        let mut a = TextAnalyzer::builder(WhitespaceTokenizer::default()).filter(f).build();
+        for q in &qs {
+            for w in asked_words(&q.1, &english, false) { let mut t = a.token_stream(&w); if !t.advance() { full.insert(w.clone()); } }
+        }
+    }
+    let mut asking = full.clone();
+    asking.extend(ASKING.iter().filter(|x| x.0 == lang).flat_map(|x| x.1.split(' ').map(String::from)));
+    let names = ["today", "own stemmer", "own stemmer, stop words", "own stemmer, stop and question words", "today, dictionary words"];
+    let (mut words, mut absent, mut low, mut weak) = ([0usize; 5], [0usize; 5], [0usize; 5], [0usize; 5]);
     for (at, (id, q, _)) in qs.iter().enumerate() {
         let mut chat: Vec<usize> = qrels[id].iter().filter(|x| *x.1 > 0).filter_map(|x| place.get(x.0.as_str()).copied()).collect();
         chat.extend((0..60).map(|i| (at * 7919 + i * 104729 + 17) % docs.len()));
         let have: Vec<HashSet<String>> = ["english", "own"].iter().map(|how| chat.iter().flat_map(|i| tools.terms(how, &format!("{} \n {}", docs[*i].2, docs[*i].1))).collect()).collect();
-        let mut hit = [false; 4];
-        for w in content(q).split_whitespace() {
-            words += 1;
-            let is_stop = stop.as_mut().is_some_and(|s| { let l = w.to_lowercase(); let mut t = s.token_stream(&l); !t.advance() });
-            for (side, how) in ["english", "own"].iter().enumerate() {
-                let t = tools.terms(how, w);
-                let gone = t.is_empty() || !t.iter().all(|t| have[side].contains(t));
-                if gone { absent[side] += 1; hit[side] = true }
-                if gone && !is_stop { absent[side + 2] += 1; hit[side + 2] = true }
-                if gone && !is_stop && side == 1 { *left.entry(w.to_lowercase()).or_default() += 1 }
-                if !gone && side == 1 { let e = tools.terms("english", w); if !e.iter().all(|t| have[0].contains(t)) { *saved.entry(w.to_lowercase()).or_default() += 1 } }
+        for (side, (how, stop, dictionary)) in [("english", &english, false), ("own", &english, false), ("own", &full, false), ("own", &asking, false), ("english", &english, true)].into_iter().enumerate() {
+            let have = &have[usize::from(how == "own")];
+            let (mut gone, mut firsts, mut first_gone) = (0usize, Vec::<String>::new(), 0usize);
+            for w in asked_words(q, stop, dictionary) {
+                let t = tools.terms(how, &w);
+                words[side] += 1;
+                if t.is_empty() || !t.iter().all(|t| have.contains(t)) { gone += 1 }
+                if let Some(f) = t.first() && !firsts.contains(f) { firsts.push(f.clone()); first_gone += usize::from(!have.contains(f)) }
             }
+            absent[side] += gone;
+            low[side] += usize::from(gone > 0);
+            weak[side] += usize::from(!firsts.is_empty() && first_gone * 4 > firsts.len());
         }
-        for (l, h) in low.iter_mut().zip(hit) { *l += usize::from(h) }
     }
-    let top = |m: HashMap<String, usize>| { let mut v: Vec<_> = m.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); v.truncate(25); v };
-    println!("{}", json!({"test": "chat", "lang": lang, "questions": qs.len(), "words": words, "columns": ["today", "own stemmer", "today + own stop words", "own stemmer + own stop words"],
-        "words_said_absent": absent, "questions_marked_low": low, "has_stop_list": stop.is_some(), "still_absent": top(left), "saved_by_own_stemmer": top(saved)}));
+    println!("{}", json!({"test": "chat", "lang": lang, "questions": qs.len(), "ways": names, "words": words, "said_absent": absent, "low_no_file_contains": low, "over_a_quarter_absent": weak}));
     Ok(())
 }

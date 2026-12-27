@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: kbx-${{ github.ref }}-3
+  group: kbx-${{ github.ref }}-4
   cancel-in-progress: true
 jobs:
   build:
@@ -24,7 +24,6 @@ jobs:
       matrix:
         include:
           - { name: chat, step: chat }
-          - { name: exact-quora, step: beir, arg: quora }
     runs-on: ubuntu-latest
     timeout-minutes: 110
     steps:
@@ -69,7 +68,7 @@ jobs:
       - if: matrix.step == 'chat'
         run: |
           set -o pipefail; pip install -q numpy pandas pyarrow
-          for l in en de es fi fr ru ar tr ro el hi ja zh th; do python py/multi.py $l d-$l 40000; bin/probe chat d-$l $l | tee -a out/r.txt; rm -rf d-$l; done
+          for l in en de es fi fr ru ar tr ro el hi ja ko zh th; do python py/multi.py $l d-$l 40000; bin/probe chat d-$l $l | tee -a out/r.txt; rm -rf d-$l; done
       - if: matrix.step == 'lang'
         run: |
           set -o pipefail; pip install -q pandas pyarrow && pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers

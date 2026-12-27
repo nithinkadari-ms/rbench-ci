@@ -1,10 +1,12 @@
 """usage: pg.py DIR DIMS. The same vectors in Postgres: half precision in line, and 1-bit codes with a second look."""
-import io, json, struct, sys, time
+import io, json, os, struct, sys, time
 import numpy as np, psycopg
 d, D = sys.argv[1], int(sys.argv[2]); v = np.memmap(f"{d}/v.f32", np.float32).reshape(-1, D); q = np.fromfile(f"{d}/q.f32", np.float32).reshape(-1, D); n = len(v)
 def topk(x):
     s = np.concatenate([v[i:i + 50000] @ x for i in range(0, n, 50000)]); return set(np.argpartition(-s, 100)[:100].tolist())
 truth = [topk(x) for x in q]
+gold = [set(g) for g in json.load(open(f'{d}/gold.json'))] if os.path.exists(f'{d}/gold.json') else None
+if gold: print(json.dumps({'test': 'pg', 'judged passages in the exact 100': round(float(np.mean([len(g & t) / len(g) for g, t in zip(gold, truth)])), 4)}))
 c = psycopg.connect("host=localhost user=postgres password=x dbname=postgres", autocommit=True); e = c.execute
 e("CREATE EXTENSION vector"); print(e("SELECT version(), extversion FROM pg_extension WHERE extname='vector'").fetchone())
 e(f"CREATE TABLE h (id int, v halfvec({D}) NOT NULL)"); e("ALTER TABLE h ALTER v SET STORAGE PLAIN")
@@ -25,12 +27,12 @@ for pool in (1000, 3000): ways[f"1 bit, best {pool} scored again from the full v
 for workers in (0, 3):
     e(f"SET max_parallel_workers_per_gather = {workers}"); e("SET min_parallel_table_scan_size = 0"); e("SET parallel_setup_cost = 0"); e("SET parallel_tuple_cost = 0")
     for name, sql in ways.items():
-        ms = []; hit = 0
+        ms = []; hit = 0; judged = []
         for r in range(2):
-            for x, t in zip(q, truth):
+            for at, (x, t) in enumerate(zip(q, truth)):
                 a = time.perf_counter(); got = [y[0] for y in e(sql, (lit(x),)).fetchall()]
-                if r: ms.append((time.perf_counter() - a) * 1000); hit += len(t & set(got))
-        ms.sort(); print(json.dumps({"test": "pg", "n": n, "way": name, "processes": workers + 1, "ms": [round(ms[len(ms) // 2], 1), round(ms[int(len(ms) * .95)], 1)], "recall@100": round(hit / len(q) / 100, 4)}), flush=True)
+                if r: ms.append((time.perf_counter() - a) * 1000); hit += len(t & set(got)); judged.append(len(gold[at] & set(got)) / len(gold[at]) if gold else 0)
+        ms.sort(); print(json.dumps({"test": "pg", "n": n, "way": name, "processes": workers + 1, "ms": [round(ms[len(ms) // 2], 1), round(ms[int(len(ms) * .95)], 1)], "recall@100": round(hit / len(q) / 100, 4), "judged passages in the 100": round(float(np.mean(judged)), 4) if gold else None}), flush=True)
 # ten searches at once
 import threading
 def many(sql, times):

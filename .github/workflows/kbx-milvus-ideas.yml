@@ -25,7 +25,24 @@ jobs:
         include:
           - { name: short, step: short }
           - { name: vec-400k, step: vec, arg: 400000 }
-          - { name: words, step: words }
+          - { name: exact-quora, step: beir, arg: quora }
+          - { name: grep-long, step: grep }
+          - { name: cohere-fiqa, step: cohere, arg: fiqa }
+          - { name: cohere-nq, step: cohere, arg: nq }
+          - { name: lang-ar, step: lang, arg: ar }
+          - { name: lang-de, step: lang, arg: de }
+          - { name: lang-el, step: lang, arg: el }
+          - { name: lang-en, step: lang, arg: en }
+          - { name: lang-es, step: lang, arg: es }
+          - { name: lang-fi, step: lang, arg: fi }
+          - { name: lang-fr, step: lang, arg: fr }
+          - { name: lang-hi, step: lang, arg: hi }
+          - { name: lang-ja, step: lang, arg: ja }
+          - { name: lang-ro, step: lang, arg: ro }
+          - { name: lang-ru, step: lang, arg: ru }
+          - { name: lang-th, step: lang, arg: th }
+          - { name: lang-tr, step: lang, arg: tr }
+          - { name: lang-zh, step: lang, arg: zh }
     runs-on: ubuntu-latest
     timeout-minutes: 110
     steps:
@@ -54,23 +71,25 @@ jobs:
       - if: matrix.step == 'grep'
         run: |
           set -o pipefail; pip install -q pandas pyarrow
-          python py/wiki.py d 400000 && bin/probe grep d | tee out/r.txt
+          python py/wiki.py d 400000 4 && bin/probe grep d | tee out/r.txt
       - if: matrix.step == 'vec'
         run: |
           set -o pipefail; pip install -q numpy pyarrow "psycopg[binary]"
           docker run -d --name pg --shm-size=5g -e POSTGRES_PASSWORD=x -p 5432:5432 pgvector/pgvector:pg17 -c shared_buffers=4GB -c max_parallel_workers=4 -c max_worker_processes=8 -c work_mem=64MB -c jit=off
           python py/dbp.py d ${{ matrix.arg }}; ls -la d; df -h / | tail -1
           bin/probe vec d 1536 | tee out/r.txt; python py/pg.py d 1536 | tee -a out/r.txt
-      - if: matrix.step == 'words'
+      - if: matrix.step == 'cohere'
         run: |
-          set -o pipefail; pip install -q numpy pandas pyarrow
-          for l in en de fr es ru fi ar tr ro el hi ja zh th; do python py/multi.py $l d-$l 40000; bin/probe lang d-$l $l d-$l/runs.json | tee -a out/r.txt; python py/words.py d-$l $l | tee -a out/r.txt; rm -rf d-$l/corpus.jsonl; done
+          set -o pipefail; pip install -q numpy pyarrow "psycopg[binary]"
+          docker run -d --name pg --shm-size=5g -e POSTGRES_PASSWORD=x -p 5432:5432 pgvector/pgvector:pg17 -c shared_buffers=4GB -c max_parallel_workers=4 -c max_worker_processes=8 -c work_mem=64MB -c jit=off
+          python py/cohere.py ${{ matrix.arg }} 400000 d | tee out/r.txt
+          bin/probe vec d 1024 | tee -a out/r.txt; python py/pg.py d 1024 | tee -a out/r.txt
       - if: matrix.step == 'lang'
         run: |
           set -o pipefail; pip install -q pandas pyarrow && pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers
           python py/multi.py ${{ matrix.arg }} d 40000
           bin/probe lang d ${{ matrix.arg }} d/runs.json | tee out/r.txt
-          python py/fuse.py d ${{ matrix.arg }} 200 | tee -a out/r.txt
+          python py/words.py d ${{ matrix.arg }} | tee -a out/r.txt; python py/fuse.py d ${{ matrix.arg }} 200 | tee -a out/r.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "r-${{ matrix.name }}", path: out/, retention-days: 14 }

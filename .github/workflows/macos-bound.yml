@@ -1,0 +1,68 @@
+name: macos-bound
+
+# What the textcode passes add to the worker's memory on macOS and Windows: sizes and times only.
+on:
+  push:
+    branches: [macos-bound]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  measure:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-arm64, os: macos-latest }
+          - { platform: windows-x64, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Git settings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: 74808c615b63c90253df30f6f366e51c032547e0
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native
+          key: ${{ matrix.platform }}
+          save-if: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: .models
+          key: models-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/manifest.json') }}
+      - name: Models
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install --quiet certifi
+            export SSL_CERT_FILE="$(python -m certifi)"
+          fi
+          python scripts/fetch_models.py > models.log 2>&1 || { tail -3 models.log; exit 1; }
+          tail -1 models.log
+      - name: Measure
+        env:
+          CONTEXTUAL_REQUIRE_MODELS: "1"
+        run: |
+          cargo build --workspace --exclude contextual-py --all-features --bins 2>&1 | tail -2
+          cargo test --workspace --exclude contextual-py --all-features --no-fail-fast --test textcode_passes --test pass_bounds -- --nocapture --test-threads=1

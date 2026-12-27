@@ -190,7 +190,7 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
     for (at, (id, q, _)) in qs.iter().enumerate() {
         let mut chat: Vec<usize> = qrels[id].iter().filter(|x| *x.1 > 0).filter_map(|x| place.get(x.0.as_str()).copied()).collect();
         chat.extend((0..60).map(|i| (at * 7919 + i * 104729 + 17) % docs.len()));
-        for (side, how) in ["english", "uax_normal"].into_iter().enumerate() {
+        for (side, how) in ["english", "own_normal"].into_iter().enumerate() {
             let have: HashSet<String> = chat.iter().flat_map(|i| tools.terms(how, &format!("{} \n {}", docs[*i].2, docs[*i].1))).collect();
             let words: Vec<bool> = content(q).split_whitespace().map(|w| { let t = tools.terms(how, w); !t.is_empty() && t.iter().all(|t| have.contains(t)) }).collect();
             count[side][0] += words.len();
@@ -203,7 +203,7 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
 
     let single = ["english", "none", "own", "own_normal", "uax_normal", "dictionary"];
     for variant in single.iter().copied().chain(["both", "by_file"]) {
-        let hows: Vec<&str> = match variant { "both" => vec!["english", "uax_normal"], "by_file" => vec!["uax_normal"], v => vec![v] };
+        let hows: Vec<&str> = match variant { "both" => vec!["english", "own_normal"], "by_file" => vec!["own_normal"], v => vec![v] };
         let mut b = Schema::builder();
         let o = || TextOptions::default().set_indexing_options(TextFieldIndexing::default().set_tokenizer("whitespace").set_index_option(IndexRecordOption::WithFreqs));
         let ident = b.add_text_field("ident", o());

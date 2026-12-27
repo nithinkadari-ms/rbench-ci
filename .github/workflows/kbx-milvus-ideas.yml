@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: kbx-${{ github.ref }}
+  group: kbx-${{ github.ref }}-2
   cancel-in-progress: true
 jobs:
   build:
@@ -23,14 +23,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: exact-kit, step: kit }
-          - { name: exact-fiqa, step: beir, arg: fiqa }
-          - { name: exact-scifact, step: beir, arg: scifact }
-          - { name: exact-nfcorpus, step: beir, arg: nfcorpus }
-          - { name: exact-quora, step: beir, arg: quora }
-          - { name: vec-100k, step: vec, arg: 100000 }
+          - { name: short, step: short }
           - { name: vec-400k, step: vec, arg: 400000 }
-          - { name: grep, step: grep }
+          - { name: lang-tr, step: lang, arg: tr }
+          - { name: lang-ro, step: lang, arg: ro }
+          - { name: lang-el, step: lang, arg: el }
           - { name: lang-ar, step: lang, arg: ar }
           - { name: lang-de, step: lang, arg: de }
           - { name: lang-en, step: lang, arg: en }
@@ -57,6 +54,11 @@ jobs:
           set -o pipefail; pip install -q numpy
           python kit/gen.py d && python kit/reference.py d
           bin/probe exact d kit | tee out/r.txt; bin/probe shared d kit | tee -a out/r.txt
+      - if: matrix.step == 'short'
+        run: |
+          set -o pipefail; pip install -q snowballstemmer numpy
+          python kit/gen.py k; bin/probe shared k kit-short | tee out/r.txt
+          for n in fiqa scifact quora; do python py/beir.py $n $n; bin/probe shared $n $n-short | tee -a out/r.txt; done
       - if: matrix.step == 'beir'
         run: |
           set -o pipefail; pip install -q snowballstemmer

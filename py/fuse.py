@@ -31,7 +31,7 @@ print(json.dumps({"test": "vectors only", "lang": lang, **score(dense)}))
 pools = {n: {q["id"]: rr([rr([runs[n][q["id"]]["main"], runs[n][q["id"]]["body"]]), dense[q["id"]]])[:150] for q in qs} for n in names}
 cov = {n: np.array([len(rel[q["id"]] & set(pools[n][q["id"]])) / len(rel[q["id"]]) for q in qs]) for n in names}
 for n in names: print(json.dumps({"test": "pool of 150", "lang": lang, "way": n, "share of judged passages in it": round(float(cov[n].mean()), 4), "questions better, worse than english": [int((cov[n] > cov["english"]).sum()), int((cov[n] < cov["english"]).sum())], "fused": score(pools[n])}))
-ways = [n for n in ("english", "own_normal", "uax_normal", "dictionary", "both") if n in names]
+ways = [n for n in ("english", "uax_normal", "dictionary", "both", "by_file") if n in names]
 qs = qs[:some]; ce = CrossEncoder("cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", max_length=256)
 pairs = [(q["id"], q["text"], i) for q in qs for i in sorted({x for n in ways for x in pools[n][q["id"]]})]
 pairs.sort(key=lambda p: len(text[p[2]])); got = ce.predict([(a, text[i]) for _, a, i in pairs], batch_size=64, show_progress_bar=False)

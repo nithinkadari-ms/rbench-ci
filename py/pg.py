@@ -15,11 +15,14 @@ with c.cursor().copy("COPY h FROM STDIN BINARY") as cp:
         p = v[i:i + 10000]; a = np.zeros(len(p), row); a["n"] = 2; a["l1"] = 4; a["id"] = np.arange(i, i + len(p)); a["l2"] = 4 + 2 * D; a["dim"] = D; a["x"] = p; cp.write(a.tobytes())
     cp.write(struct.pack(">h", -1))
 load = time.time() - t; e(f"CREATE TABLE b AS SELECT id, binary_quantize(v)::bit({D}) AS b FROM h"); e("CREATE UNIQUE INDEX ON h (id)"); e("VACUUM ANALYZE h"); e("VACUUM ANALYZE b")
-size = {t: e(f"SELECT pg_table_size('{t}')").fetchone()[0] // 10**6 for t in "hb"}; print(json.dumps({"test": "pg", "n": n, "dims": D, "load_s": round(load), "mb": size}))
+# as the passages are stored: full precision, out of line, with some text beside it
+e(f"CREATE TABLE f AS SELECT id, repeat('some passage text ', 70) AS t, v::vector({D}) AS v FROM h"); e("CREATE UNIQUE INDEX ON f (id)"); e("VACUUM ANALYZE f")
+size = {t: e(f"SELECT pg_table_size('{t}')").fetchone()[0] // 10**6 for t in "hbf"}; print(json.dumps({"test": "pg", "n": n, "dims": D, "load_s": round(load), "mb": size}))
 lit = lambda x: "[" + ",".join(f"{y:.7g}" for y in x) + "]"
 ways = {"half, <=> (our plan)": f"SELECT id FROM h ORDER BY v <=> %s::halfvec({D}) LIMIT 100", "half, <#> (lengths are 1)": f"SELECT id FROM h ORDER BY v <#> %s::halfvec({D}) LIMIT 100"}
 for pool in (300, 1000, 3000): ways[f"1 bit, best {pool} scored again"] = f"WITH q AS MATERIALIZED (SELECT %s::halfvec({D}) AS v), c AS MATERIALIZED (SELECT id FROM b ORDER BY b <~> (SELECT binary_quantize(v)::bit({D}) FROM q) LIMIT {pool}) SELECT h.id FROM c JOIN h USING (id) ORDER BY h.v <#> (SELECT v FROM q) LIMIT 100"
-for workers in (0, 2, 3):
+for pool in (1000, 3000): ways[f"1 bit, best {pool} scored again from the full vectors"] = ways[f"1 bit, best {pool} scored again"].replace("SELECT h.id FROM c JOIN h USING (id) ORDER BY h.v <#> (SELECT v FROM q)", f"SELECT f.id FROM c JOIN f USING (id) ORDER BY f.v <#> (SELECT v::vector({D}) FROM q)")
+for workers in (0, 3):
     e(f"SET max_parallel_workers_per_gather = {workers}"); e("SET min_parallel_table_scan_size = 0"); e("SET parallel_setup_cost = 0"); e("SET parallel_tuple_cost = 0")
     for name, sql in ways.items():
         ms = []; hit = 0
@@ -28,4 +31,12 @@ for workers in (0, 2, 3):
                 a = time.perf_counter(); got = [y[0] for y in e(sql, (lit(x),)).fetchall()]
                 if r: ms.append((time.perf_counter() - a) * 1000); hit += len(t & set(got))
         ms.sort(); print(json.dumps({"test": "pg", "n": n, "way": name, "processes": workers + 1, "ms": [round(ms[len(ms) // 2], 1), round(ms[int(len(ms) * .95)], 1)], "recall@100": round(hit / len(q) / 100, 4)}), flush=True)
+# ten searches at once
+import threading
+def many(sql, times):
+    k = psycopg.connect("host=localhost user=postgres password=x dbname=postgres", autocommit=True); k.execute("SET max_parallel_workers_per_gather = 0")
+    for x in q[:20]: a = time.perf_counter(); k.execute(sql, (lit(x),)).fetchall(); times.append((time.perf_counter() - a) * 1000)
+for name in ("half, <=> (our plan)", "1 bit, best 1000 scored again", "1 bit, best 3000 scored again"):
+    times = []; th = [threading.Thread(target=many, args=(ways[name], times)) for _ in range(10)]; [t.start() for t in th]; [t.join() for t in th]; times.sort()
+    print(json.dumps({"test": "pg, 10 at once, one process each", "n": n, "way": name, "ms": [round(times[len(times) // 2], 1), round(times[int(len(times) * .95)], 1)]}), flush=True)
 print("\n".join(r[0] for r in e("EXPLAIN (ANALYZE, BUFFERS) " + ways["half, <=> (our plan)"], (lit(q[0]),)).fetchall())[:1500])

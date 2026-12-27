@@ -57,6 +57,18 @@ fn algorithm(lang: &str) -> Option<Algorithm> {
     })
 }
 
+/// The stemmer of a language told from a text; English when it has none.
+fn told(text: &str) -> Algorithm {
+    match whatlang::detect(text).map(|i| i.lang().code()) {
+        Some("ara") => Algorithm::Arabic, Some("deu") => Algorithm::German, Some("ell") => Algorithm::Greek,
+        Some("spa") => Algorithm::Spanish, Some("fin") => Algorithm::Finnish, Some("fra") => Algorithm::French,
+        Some("ron") => Algorithm::Romanian, Some("rus") => Algorithm::Russian, Some("tur") => Algorithm::Turkish,
+        Some("ita") => Algorithm::Italian, Some("por") => Algorithm::Portuguese, Some("nld") => Algorithm::Dutch,
+        Some("swe") => Algorithm::Swedish, Some("dan") => Algorithm::Danish, Some("nob") => Algorithm::Norwegian,
+        Some("hun") => Algorithm::Hungarian, Some("tam") => Algorithm::Tamil, _ => Algorithm::English,
+    }
+}
+
 /// Arabic letter forms, vowel marks and tatweel; decimal digits of any script to 0-9.
 fn normal(word: &str) -> String {
     word.chars().filter_map(|c| match c {
@@ -163,9 +175,35 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
     println!("{}", json!({"test": "detect", "lang": lang, "files": files, "questions": asked}));
 
     let mut result = serde_json::Map::new();
+    // "by_file": the stemmer follows the language told from each file (20 passages); a question is cut with every
+    // stemmer used by at least 2% of the files.
+    let of_file: Vec<Algorithm> = docs.chunks(20).map(|c| told(&c.iter().map(|d| d.1.as_str()).collect::<Vec<_>>().join("\n"))).collect();
+    let mut used: Vec<Algorithm> = Vec::new();
+    for a in &of_file {
+        if !used.contains(a) && of_file.iter().filter(|b| *b == a).count() * 50 >= of_file.len() { used.push(*a) }
+    }
+    // A small chat: a question's judged passages and 60 others (about two files). Which question words does the engine
+    // say no file contains, though another form of the word is there?
+    let qrels: HashMap<String, HashMap<String, i64>> = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/qrels.json"))?)?;
+    let place: HashMap<&str, usize> = docs.iter().enumerate().map(|(i, d)| (d.0.as_str(), i)).collect();
+    let mut count = [[0usize; 3]; 2];
+    for (at, (id, q, _)) in qs.iter().enumerate() {
+        let mut chat: Vec<usize> = qrels[id].iter().filter(|x| *x.1 > 0).filter_map(|x| place.get(x.0.as_str()).copied()).collect();
+        chat.extend((0..60).map(|i| (at * 7919 + i * 104729 + 17) % docs.len()));
+        for (side, how) in ["english", "uax_normal"].into_iter().enumerate() {
+            let have: HashSet<String> = chat.iter().flat_map(|i| tools.terms(how, &format!("{} \n {}", docs[*i].2, docs[*i].1))).collect();
+            let words: Vec<bool> = content(q).split_whitespace().map(|w| { let t = tools.terms(how, w); !t.is_empty() && t.iter().all(|t| have.contains(t)) }).collect();
+            count[side][0] += words.len();
+            count[side][1] += words.iter().filter(|w| !**w).count();
+            count[side][2] += usize::from(words.iter().any(|w| !*w));
+        }
+    }
+    println!("{}", json!({"test": "small chat", "lang": lang, "questions": qs.len(), "question_words": count[0][0],
+        "said_absent_english_stemmer": count[0][1], "said_absent_own_stemmer": count[1][1], "questions_marked_low_english": count[0][2], "questions_marked_low_own": count[1][2]}));
+
     let single = ["english", "none", "own", "own_normal", "uax_normal", "dictionary"];
-    for variant in single.iter().copied().chain(["both"]) {
-        let hows: Vec<&str> = if variant == "both" { vec!["english", "uax_normal"] } else { vec![variant] };
+    for variant in single.iter().copied().chain(["both", "by_file"]) {
+        let hows: Vec<&str> = match variant { "both" => vec!["english", "uax_normal"], "by_file" => vec!["uax_normal"], v => vec![v] };
         let mut b = Schema::builder();
         let o = || TextOptions::default().set_indexing_options(TextFieldIndexing::default().set_tokenizer("whitespace").set_index_option(IndexRecordOption::WithFreqs));
         let ident = b.add_text_field("ident", o());
@@ -173,7 +211,8 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
         let index = Index::create_in_ram(b.build());
         let mut w = index.writer_with_num_threads::<TantivyDocument>(1, 1_000_000_000)?;
         let t = std::time::Instant::now();
-        for (_, text, title) in &docs {
+        for (at, (_, text, title)) in docs.iter().enumerate() {
+            if variant == "by_file" { tools.own = Some(Stemmer::create(of_file[at / 20])) }
             let mut d = TantivyDocument::default();
             d.add_text(ident, raw(text).join(" "));
             for (h, (a, c)) in hows.iter().zip(&fields) {
@@ -203,19 +242,46 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
             if clauses.is_empty() { return Ok(Vec::new()) }
             Ok(s.search(&BooleanQuery::new(clauses), &TopDocs::with_limit(100).order_by_score())?.into_iter().map(|(_, a)| docs[a.doc_id as usize].0.clone()).collect())
         };
+        let mut asked_terms = |h: &str, q: &str| -> Vec<Vec<String>> {
+            if variant != "by_file" { return vec![tools.terms(h, q)] }
+            used.iter().map(|a| { tools.own = Some(Stemmer::create(*a)); tools.terms(h, q) }).collect()
+        };
+        // Question words the engine would report as "in no file": none of a word's terms occurs in any passage text or title.
+        let (mut asked, mut absent, mut hit) = (0usize, 0usize, 0usize);
+        for (_, q, _) in &qs {
+            let mut any = false;
+            for word in content(q).split_whitespace() {
+                asked += 1;
+                let mut found = false;
+                for (h, (a, t)) in hows.iter().zip(&fields) {
+                    for terms in asked_terms(h, word) {
+                        for f in [a, t] {
+                            let mut all = !terms.is_empty();
+                            for x in &terms { all &= s.doc_freq(&Term::from_field_text(*f, x))? > 0 }
+                            found |= all;
+                        }
+                    }
+                }
+                if !found { absent += 1; any = true }
+            }
+            hit += usize::from(any);
+        }
+        println!("{}", json!({"test": "words in no file", "lang": lang, "way": variant, "question_words": asked, "reported_absent": absent, "questions_with_one": hit, "of": qs.len(), "index_mb": bytes / 1_000_000}));
         let mut lists = serde_json::Map::new();
         for (id, q, _) in &qs {
             let mut main = vec![(ident, raw(q))];
             let mut body = Vec::new();
             let c = content(q);
             for (h, (a, t)) in hows.iter().zip(&fields) {
-                let terms = tools.terms(h, q);
-                main.push((*a, terms.clone()));
-                main.push((*t, terms));
-                body.push((*a, tools.terms(h, &c)));
+                for terms in asked_terms(h, q) {
+                    main.push((*a, terms.clone()));
+                    main.push((*t, terms));
+                }
+                for terms in asked_terms(h, &c) { body.push((*a, terms)) }
             }
             lists.insert(id.clone(), json!({"main": find(main)?, "body": find(body)?}));
         }
+        tools.own = algorithm(lang).map(Stemmer::create);
         result.insert(variant.to_string(), lists.into());
     }
     std::fs::write(out, serde_json::to_string(&result)?)?;

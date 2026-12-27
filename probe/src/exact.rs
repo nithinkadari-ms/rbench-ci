@@ -245,9 +245,23 @@ impl Bm25StatisticsProvider for Sum {
 /// Several indexes scored with summed statistics: the stock collector (early stopping) against one that scores every match.
 pub fn shared(dir: &str, name: &str) -> anyhow::Result<()> {
     let docs = crate::read(&format!("{dir}/corpus.jsonl"))?;
-    let qs = crate::read(&format!("{dir}/queries.jsonl"))?;
+    let mut qs = crate::read(&format!("{dir}/queries.jsonl"))?;
+    if name.ends_with("-short") {
+        // one and two frequent words: the block maximum is then the only bound there is
+        let mut df: HashMap<&str, usize> = HashMap::new();
+        for d in &docs {
+            let mut w: Vec<&str> = d.1.split_whitespace().collect();
+            w.sort_unstable();
+            w.dedup();
+            for w in w { *df.entry(w).or_default() += 1 }
+        }
+        let mut common: Vec<(&str, usize)> = df.into_iter().filter(|x| x.1 >= docs.len() / 200 && x.1 >= 200).collect();
+        common.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        common.truncate(600);
+        qs = common.iter().enumerate().map(|(i, w)| (i.to_string(), if i % 2 == 0 { w.0.to_string() } else { format!("{} {}", w.0, common[(i * 37) % common.len()].0) }, String::new())).collect();
+    }
     let len = |t: &str| t.split_whitespace().count();
-    for (scheme, parts) in [("as_loaded", 8usize), ("as_loaded", 60), ("by_length", 8), ("by_length", 60), ("mixed", 60)] {
+    for (scheme, parts) in [("as_loaded", 8usize), ("as_loaded", 60), ("by_length", 8), ("by_length", 60), ("mixed", 60), ("mixed", 8), ("odd", 8)] {
         let mut order: Vec<usize> = (0..docs.len()).collect();
         if scheme != "as_loaded" {
             order.sort_by_key(|i| len(&docs[*i].1));
@@ -260,6 +274,11 @@ pub fn shared(dir: &str, name: &str) -> anyhow::Result<()> {
             any.sort_by_key(|i| (i.wrapping_mul(2654435761)) % 1_000_003);
             let size = half.div_ceil(parts).max(1);
             order = band.chunks(size).zip(any.chunks(size)).flat_map(|(a, b)| a.iter().chain(b).copied().collect::<Vec<_>>()).collect();
+        }
+        if scheme == "odd" {
+            // seven parts of the shortest passages, one with the longest quarter: far-apart average lengths, wide spread inside
+            order.sort_by_key(|i| { let l = len(&docs[*i].1); (l > 0, (i.wrapping_mul(2654435761)) % 1_000_003) });
+            order.sort_by_key(|i| len(&docs[*i].1) / 150);
         }
         let size = order.len().div_ceil(parts);
         let mut built = Vec::new();

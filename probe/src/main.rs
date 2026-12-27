@@ -7,6 +7,7 @@ fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a[0].as_str() {
         "lang" => lang::run(&a[1], &a[2], &a[3]),
+        "chat" => lang::chat(&a[1], &a[2]),
         "exact" => exact::run(&a[1], &a[2]),
         "shared" => exact::shared(&a[1], &a[2]),
         "grep" => grep::run(&a[1]),

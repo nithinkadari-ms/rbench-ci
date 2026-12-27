@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: kbx-${{ github.ref }}-2
+  group: kbx-${{ github.ref }}-3
   cancel-in-progress: true
 jobs:
   build:
@@ -23,26 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: short, step: short }
-          - { name: vec-400k, step: vec, arg: 400000 }
+          - { name: chat, step: chat }
           - { name: exact-quora, step: beir, arg: quora }
-          - { name: grep-long, step: grep }
-          - { name: cohere-fiqa, step: cohere, arg: fiqa }
-          - { name: cohere-nq, step: cohere, arg: nq }
-          - { name: lang-ar, step: lang, arg: ar }
-          - { name: lang-de, step: lang, arg: de }
-          - { name: lang-el, step: lang, arg: el }
-          - { name: lang-en, step: lang, arg: en }
-          - { name: lang-es, step: lang, arg: es }
-          - { name: lang-fi, step: lang, arg: fi }
-          - { name: lang-fr, step: lang, arg: fr }
-          - { name: lang-hi, step: lang, arg: hi }
-          - { name: lang-ja, step: lang, arg: ja }
-          - { name: lang-ro, step: lang, arg: ro }
-          - { name: lang-ru, step: lang, arg: ru }
-          - { name: lang-th, step: lang, arg: th }
-          - { name: lang-tr, step: lang, arg: tr }
-          - { name: lang-zh, step: lang, arg: zh }
     runs-on: ubuntu-latest
     timeout-minutes: 110
     steps:
@@ -84,6 +66,10 @@ jobs:
           docker run -d --name pg --shm-size=5g -e POSTGRES_PASSWORD=x -p 5432:5432 pgvector/pgvector:pg17 -c shared_buffers=4GB -c max_parallel_workers=4 -c max_worker_processes=8 -c work_mem=64MB -c jit=off
           python py/cohere.py ${{ matrix.arg }} 400000 d | tee out/r.txt
           bin/probe vec d 1024 | tee -a out/r.txt; python py/pg.py d 1024 | tee -a out/r.txt
+      - if: matrix.step == 'chat'
+        run: |
+          set -o pipefail; pip install -q numpy pandas pyarrow
+          for l in en de es fi fr ru ar tr ro el hi ja zh th; do python py/multi.py $l d-$l 40000; bin/probe chat d-$l $l | tee -a out/r.txt; rm -rf d-$l; done
       - if: matrix.step == 'lang'
         run: |
           set -o pipefail; pip install -q pandas pyarrow && pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers

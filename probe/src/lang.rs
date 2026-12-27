@@ -287,3 +287,49 @@ pub fn run(dir: &str, lang: &str, out: &str) -> anyhow::Result<()> {
     std::fs::write(out, serde_json::to_string(&result)?)?;
     Ok(())
 }
+
+/// Which question words are said to be in no file of a small chat (the judged passages of the question and 60 others),
+/// with the English or the language's own stemmer, with and without the language's own stop words.
+pub fn chat(dir: &str, lang: &str) -> anyhow::Result<()> {
+    use tantivy::tokenizer::{Language, StopWordFilter};
+    let docs = crate::read(&format!("{dir}/corpus.jsonl"))?;
+    let qs = crate::read(&format!("{dir}/queries.jsonl"))?;
+    let qrels: HashMap<String, HashMap<String, i64>> = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/qrels.json"))?)?;
+    let place: HashMap<&str, usize> = docs.iter().enumerate().map(|(i, d)| (d.0.as_str(), i)).collect();
+    let mut tools = Tools {
+        fold: TextAnalyzer::builder(WhitespaceTokenizer::default()).filter(AsciiFoldingFilter).build(),
+        english: Stemmer::create(Algorithm::English),
+        own: algorithm(lang).map(Stemmer::create),
+    };
+    let list = match lang {
+        "de" => Some(Language::German), "es" => Some(Language::Spanish), "fi" => Some(Language::Finnish), "fr" => Some(Language::French),
+        "ru" => Some(Language::Russian), "en" => Some(Language::English), _ => None,
+    }.and_then(StopWordFilter::new);
+    let mut stop = list.map(|f| TextAnalyzer::builder(WhitespaceTokenizer::default()).filter(f).build());
+    let mut left: HashMap<String, usize> = HashMap::new();
+    let mut saved: HashMap<String, usize> = HashMap::new();
+    let (mut words, mut absent, mut low) = (0usize, [0usize; 4], [0usize; 4]);
+    for (at, (id, q, _)) in qs.iter().enumerate() {
+        let mut chat: Vec<usize> = qrels[id].iter().filter(|x| *x.1 > 0).filter_map(|x| place.get(x.0.as_str()).copied()).collect();
+        chat.extend((0..60).map(|i| (at * 7919 + i * 104729 + 17) % docs.len()));
+        let have: Vec<HashSet<String>> = ["english", "own"].iter().map(|how| chat.iter().flat_map(|i| tools.terms(how, &format!("{} \n {}", docs[*i].2, docs[*i].1))).collect()).collect();
+        let mut hit = [false; 4];
+        for w in content(q).split_whitespace() {
+            words += 1;
+            let is_stop = stop.as_mut().is_some_and(|s| { let l = w.to_lowercase(); let mut t = s.token_stream(&l); !t.advance() });
+            for (side, how) in ["english", "own"].iter().enumerate() {
+                let t = tools.terms(how, w);
+                let gone = t.is_empty() || !t.iter().all(|t| have[side].contains(t));
+                if gone { absent[side] += 1; hit[side] = true }
+                if gone && !is_stop { absent[side + 2] += 1; hit[side + 2] = true }
+                if gone && !is_stop && side == 1 { *left.entry(w.to_lowercase()).or_default() += 1 }
+                if !gone && side == 1 { let e = tools.terms("english", w); if !e.iter().all(|t| have[0].contains(t)) { *saved.entry(w.to_lowercase()).or_default() += 1 } }
+            }
+        }
+        for (l, h) in low.iter_mut().zip(hit) { *l += usize::from(h) }
+    }
+    let top = |m: HashMap<String, usize>| { let mut v: Vec<_> = m.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); v.truncate(25); v };
+    println!("{}", json!({"test": "chat", "lang": lang, "questions": qs.len(), "words": words, "columns": ["today", "own stemmer", "today + own stop words", "own stemmer + own stop words"],
+        "words_said_absent": absent, "questions_marked_low": low, "has_stop_list": stop.is_some(), "still_absent": top(left), "saved_by_own_stemmer": top(saved)}));
+    Ok(())
+}

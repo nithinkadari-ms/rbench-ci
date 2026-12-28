@@ -1,0 +1,55 @@
+name: win-bin
+# Release build of the worker and the Python module for Windows x64, for a local test. A push to
+# this branch builds the commit named in win-bin-ref.txt; the result leaves encrypted.
+on:
+  push:
+    branches: [win-bin]
+permissions:
+  contents: read
+concurrency:
+  group: win-bin
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci, persist-credentials: false }
+      - id: ref
+        run: echo "sha=$(tr -d '[:space:]' < ci/win-bin-ref.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ steps.ref.outputs.sha }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - run: git config --global core.longpaths true && cd src && rustup toolchain install && rustc --version && git rev-parse HEAD
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Build
+        working-directory: src
+        env:
+          CARGO_TERM_COLOR: never
+          CARGO_INCREMENTAL: "0"
+          CARGO_TARGET_DIR: D:/t
+        run: |
+          cargo build --release -p contextual-worker --bin contextual-worker > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "^error" "$RUNNER_TEMP/build.log" | head -20; exit 1; }
+          python -m pip install --quiet maturin==1.8.3
+          python -m maturin build --release -m crates/contextual-py/Cargo.toml -o "$RUNNER_TEMP/bin/wheels" > "$RUNNER_TEMP/wheel.log" 2>&1 || { grep -E "^error" "$RUNNER_TEMP/wheel.log" | head -20; exit 1; }
+      - name: Package
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          cp /d/t/release/contextual-worker.exe "$RUNNER_TEMP/bin/"
+          find /d/t/release -maxdepth 2 \( -name '*onnxruntime*.dll' -o -name 'DirectML.dll' -o -name 'duckdb.dll' -o -name '*pdfium*.dll' \) -exec cp -n {} "$RUNNER_TEMP/bin/" \;
+          git -C src rev-parse HEAD > "$RUNNER_TEMP/bin/commit.txt"
+          ls -la "$RUNNER_TEMP/bin" "$RUNNER_TEMP/bin/wheels" | awk '{print $5, $9}'
+          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out win-bin.tgz.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: win-bin, path: win-bin.tgz.enc, retention-days: 7 }

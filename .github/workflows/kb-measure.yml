@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-8
+  group: kb-measure-9
   cancel-in-progress: false
 env:
   SOURCE: "35fdc1ff14bd5fda1379562e3e2ee3aeaf745d69"
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [life] }
+      matrix: { job: [acc, photos] }
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -63,7 +63,7 @@ jobs:
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit/kit.enc | tar xzf - -C kit; pip install -q numpy pyarrow
           if [ ${{ matrix.job }} = photos ]; then pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers; fi
-          ulimit -n 1000000 || true; python3 kit/py/run.py ${{ matrix.job }} smoke 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; exit 1; }
+          ulimit -n 1000000 || true; python3 kit/py/run.py ${{ matrix.job }} 1000 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; exit 1; }
       - if: always()
         run: mkdir -p out; tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out.enc
       - uses: actions/upload-artifact@v4

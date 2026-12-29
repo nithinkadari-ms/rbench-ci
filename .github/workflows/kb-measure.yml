@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-30
+  group: kb-measure-31
   cancel-in-progress: false
 env:
   SOURCE: "25f2e4411cd1ed0d5601452e4cd0268d5e3165c8"
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [acc, acc10k, five, photos, life, lifeE, files] }
+      matrix: { job: [speed.1, speed.2, speed.3, speed200, speed400] }
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:

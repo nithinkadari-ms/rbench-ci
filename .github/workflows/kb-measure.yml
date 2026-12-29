@@ -7,11 +7,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-7
+  group: kb-measure-8
   cancel-in-progress: false
 env:
-  SOURCE: "c110b14ab88f3b7b18f8f08ebc587bc20b1fb104"
-  DEPS: "52551502999"
+  SOURCE: "35fdc1ff14bd5fda1379562e3e2ee3aeaf745d69"
+  DEPS: "52552772311"
   VECTORS: "52540971627"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"

@@ -5,11 +5,13 @@ on:
     branches: [kb-measure]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: kb-measure
   cancel-in-progress: false
 env:
-  SOURCE: "2209c5483ebf6a096a114b64415b6586d6ddaf52"
+  SOURCE: "7c2b250f34cece5d3b0b3d605905f9779a5ddc44"
+  DEPS: ""
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -20,11 +22,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        if: env.DEPS != ''
+        continue-on-error: true
+        with: { name: deps, path: deps, run-id: "${{ env.DEPS }}", github-token: "${{ github.token }}" }
       - name: Build
         run: |
-          rustup toolchain install > /dev/null 2>&1; cp Cargo.lock eval/kbm/Cargo.lock; cd eval/kbm
-          if ! cargo build --release > build.log 2>&1; then grep -E '^(error|warning: unused)' build.log | sort | uniq -c | head -5; tar czf - build.log | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/kit.enc"; exit 1; fi
+          rustup toolchain install > /dev/null 2>&1; cd eval/kbm
+          if [ -f ../../deps/deps.enc ]; then openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in ../../deps/deps.enc | zstd -dc | tar xf -; else cp ../../Cargo.lock Cargo.lock; fi
+          keep() { tar cf - Cargo.lock target/release/build target/release/deps target/release/.fingerprint | zstd -3 -T0 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/deps.enc"; }
+          if ! cargo build --release > build.log 2>&1; then echo "errors: $(grep -cE '^error' build.log)"; tar czf - build.log | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/kit.enc"; keep; exit 1; fi; keep
           tar czf - -C target/release kbm -C "$PWD" py | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/kit.enc"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: kit, path: "${{ runner.temp }}/kit.enc", retention-days: 5 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: deps, path: "${{ runner.temp }}/deps.enc", retention-days: 5, compression-level: 0 }

@@ -7,17 +7,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: parse-speed-1798568509
+  group: parse-speed-1798569091
   cancel-in-progress: false
 env:
   SOURCE: "0801bd7faf664c9a9322fbbe2799dd3b082c8638"
-  KIT: ""
+  KIT: "52584725578"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
 jobs:
   build:
-    if: "'' == ''"
+    if: "'52584725578' == ''"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -30,8 +30,7 @@ jobs:
         run: |
           set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
           build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
-          gh run download 52566462050 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old
-          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_new; strip kit/worker_new
+          true
           cp probes/parse_speed/*.py kit/
       - name: Documents
         run: |
@@ -49,9 +48,9 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix:
-        job: [none]
+        job: [proto, files]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -68,4 +67,10 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | sed -n 2p
           export CONTEXTUAL__PARSER__MODELS_DIR="$PWD/.models" CONTEXTUAL__LIMITS__PARSE_TIMEOUT_SECS=3000 CONTEXTUAL__LIMITS__INGEST_STALE_SECS=9000 CONTEXTUAL__RENDER__DOCX_RENDERER="$PWD/kit/renderers/wordcraft-cli" CONTEXTUAL__RENDER__PPTX_RENDERER="$PWD/kit/renderers/deckcraft-cli"
           chmod -R +x kit; D() { python3 kit/drive.py kit/parse_speed "$@"; }
-          true
+          M="--env MALLOC_MMAP_THRESHOLD_=33554432 --env MALLOC_TRIM_THRESHOLD_=2147483647 --env MALLOC_TOP_PAD_=16777216"
+          ONE="--env DOCLING_RS_PDF_THREADS=1 --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1"
+          run() { w=$1; shift; D kit/$w kit/corpus out.jsonl "$@"; python3 kit/show.py out.jsonl base | grep -A1 "LABEL $1 "; python3 kit/show.py out.jsonl base | sed -n "/LABEL $1 /,/LABEL/p" | grep KIND; }
+          case $JOB in
+          proto) run worker base; run worker_new new; run worker_new new_w2 --set PARSER__PAGE_WORKERS=2 --set PARSER__INTRA_THREADS=2 --set PARSER__OCR_SESSIONS=4;;
+          files) run worker base; run worker four_1t --at-once 4 $ONE; run worker four_1t_malloc --at-once 4 $ONE $M;;
+          esac; python3 kit/show.py out.jsonl base --files | grep ^FILE

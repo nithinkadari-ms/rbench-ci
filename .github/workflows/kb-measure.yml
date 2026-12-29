@@ -7,10 +7,10 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-9
+  group: kb-measure-10
   cancel-in-progress: false
 env:
-  SOURCE: "35fdc1ff14bd5fda1379562e3e2ee3aeaf745d69"
+  SOURCE: "e2f0af8fa81208fb7b128c32abb512f381082684"
   DEPS: "52552772311"
   VECTORS: "52540971627"
   CARGO_TERM_COLOR: never
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [acc, photos] }
+      matrix: { job: [files] }
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

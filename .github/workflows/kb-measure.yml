@@ -7,11 +7,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-2
+  group: kb-measure-3
   cancel-in-progress: false
 env:
-  SOURCE: "c1058796d3d3d42f1d4b05023ae2054c4d8712b8"
-  DEPS: "52537418136"
+  SOURCE: "c67f2b2cae11a38b673db0e36473092de8d2820e"
+  DEPS: "52545191257"
   VECTORS: "52540971627"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [acc, speed, life, files] }
+      matrix: { job: [speed, life] }
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

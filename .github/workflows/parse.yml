@@ -1,0 +1,81 @@
+name: parse-speed
+# Times of the parser on public documents. Logs show counts and times only.
+on:
+  push:
+    branches: [parse-speed]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: parse-speed
+  cancel-in-progress: false
+env:
+  SOURCE: "baf3491f06c9c1233c96b34b2e21d859ba99196f"
+  KIT: ""
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+jobs:
+  build:
+    if: "'' == ''"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/cache@v4
+        with: { path: "~/.cargo/registry\n~/.cargo/git\ntarget", key: "parse-speed-${{ env.SOURCE }}", restore-keys: "parse-speed-" }
+      - name: Build
+        run: |
+          set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
+          build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker; strip kit/worker
+          cp Cargo.lock probes/parse_speed/; build --manifest-path probes/parse_speed/Cargo.toml --target-dir target; cp target/release/parse_speed kit/; strip kit/parse_speed
+          crate=$(ls -d ~/.cargo/registry/src/*/docling-pdf-2.84.0 | head -1); cp -r "$crate" "$RUNNER_TEMP/docling-pdf"; python3 probes/parse_speed/instrument.py "$PWD" "$RUNNER_TEMP/docling-pdf"
+          build --config "patch.crates-io.docling-pdf.path=\"$RUNNER_TEMP/docling-pdf\"" -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_prof; strip kit/worker_prof
+          cp probes/parse_speed/*.py kit/
+      - name: Documents
+        run: |
+          sudo apt-get -qq update > /dev/null; sudo apt-get -qq install -y libreoffice-impress > /dev/null 2>&1
+          pip install -q pypdfium2 pillow; python3 kit/corpus.py kit/corpus
+      - uses: actions/cache/restore@v4
+        with: { path: "${{ runner.temp }}/renderers", key: renderers-wordcraft-v0.18.1-deckcraft-v0.18.1-zip9-serde157-v4 }
+      - run: |
+          cp -r "$RUNNER_TEMP/renderers" kit/ 2>/dev/null || echo "no renderers"; du -sh kit | cut -f1; tar czf - kit | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out kit.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: kit, path: kit.enc, retention-days: 7, compression-level: 0 }
+  measure:
+    needs: build
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        job: [stages4, stages1, memory, split]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - uses: actions/cache/restore@v4
+        with: { path: .models, key: "models-${{ hashFiles('models/manifest.json') }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: kit, path: ., run-id: "${{ env.KIT != '' && env.KIT || github.run_id }}", github-token: "${{ github.token }}" }
+      - name: Measure
+        env: { JOB: "${{ matrix.job }}" }
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit.enc | tar xzf -; python3 scripts/fetch_models.py > /dev/null
+          grep -m1 'model name' /proc/cpuinfo; nproc; free -m | sed -n 2p
+          export CONTEXTUAL__PARSER__MODELS_DIR="$PWD/.models" CONTEXTUAL__LIMITS__PARSE_TIMEOUT_SECS=3000 CONTEXTUAL__LIMITS__INGEST_STALE_SECS=9000 CONTEXTUAL__RENDER__DOCX_RENDERER="$PWD/kit/renderers/wordcraft-cli" CONTEXTUAL__RENDER__PPTX_RENDERER="$PWD/kit/renderers/deckcraft-cli"
+          chmod -R +x kit; D() { python3 kit/drive.py kit/parse_speed "$@"; }
+          case $JOB in
+          stages4) D kit/worker_prof kit/corpus out.jsonl base --env DOCLING_RS_TIMING=1 --replies replies; python3 kit/show.py out.jsonl base --files
+            docker run -d --name pg --shm-size=2g -e POSTGRES_PASSWORD=x -p 5432:5432 pgvector/pgvector:pg17 > /dev/null; sleep 8
+            PARSE_SPEED_PG=postgres://postgres:x@localhost:5432/postgres kit/parse_speed after replies/*.json 2> after.err | python3 -c "import json,sys; [print('AFTER', n, r['mb'].__round__(1), r['leaves'], *(round(r[k], 2) for k in ('read_reply_s','passages_s','keyword_s','index_whole_s'))) for n, r in enumerate(map(json.loads, sys.stdin), 1)]" || tail -c 300 after.err
+            D kit/worker kit/corpus out.jsonl plain; python3 kit/show.py out.jsonl base | grep LABEL;;
+          stages1) D kit/worker_prof kit/corpus out.jsonl one --cpus 1 --env DOCLING_RS_TIMING=1 --env DOCLING_RS_PDF_THREADS=1 --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1; python3 kit/show.py out.jsonl one --files;;
+          memory) M="--env MALLOC_MMAP_THRESHOLD_=33554432 --env MALLOC_TRIM_THRESHOLD_=2147483647 --env MALLOC_TOP_PAD_=16777216"; T="--env GLIBC_TUNABLES=glibc.malloc.hugetlb=1"
+            for v in "base" "malloc $M" "huge $T" "both $M $T" "arena --set PARSER__ONNX_CPU_ARENA=true" "again"; do D kit/worker kit/corpus out.jsonl $v; python3 kit/show.py out.jsonl base | grep -A1 "LABEL ${v%% *} "; done; python3 kit/show.py out.jsonl base --files;;
+          split) W="--set PARSER__PAGE_WORKERS=2 --set PARSER__INTRA_THREADS=2"; H="--at-once 2 --set PARSER__INTRA_THREADS=2 --set PARSER__TABLE_INTRA_THREADS=2 --set TABLES__INTRA_THREADS=2 --env DOCLING_RS_PDF_THREADS=2"
+            for v in "base" "workers2x2 $W" "two_files --at-once 2" "two_files_2t $H" "again"; do D kit/worker kit/corpus out.jsonl $v; python3 kit/show.py out.jsonl base | grep -A1 "LABEL ${v%% *} "; done; python3 kit/show.py out.jsonl base --files;;
+          esac

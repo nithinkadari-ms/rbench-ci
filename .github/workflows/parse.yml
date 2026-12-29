@@ -7,17 +7,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: parse-speed-1798569091
+  group: parse-speed-1798569549
   cancel-in-progress: false
 env:
-  SOURCE: "0801bd7faf664c9a9322fbbe2799dd3b082c8638"
-  KIT: "52584725578"
+  SOURCE: "78adb0798abeceb94ca7308310646937e0268ec1"
+  KIT: ""
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
 jobs:
   build:
-    if: "'52584725578' == ''"
+    if: "'' == ''"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -30,7 +30,16 @@ jobs:
         run: |
           set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
           build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
-          true
+          gh run download 52584725578 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_new2; strip kit/worker_new2
+          cp Cargo.lock probes/parse_speed/; build --manifest-path probes/parse_speed/Cargo.toml --target-dir target; cp target/release/parse_speed kit/parse_speed2; strip kit/parse_speed2
+          cp -r "$(ls -d ~/.cargo/registry/src/*/docling-onnx-2.84.0 | head -1)" "$RUNNER_TEMP/docling-onnx"
+          python3 - "$RUNNER_TEMP/docling-onnx/src/lib.rs" <<'PY'
+          import sys
+          p = sys.argv[1]; s = open(p).read(); a = "Session::builder(environment()?).map_err(|e| e.to_string())"; assert s.count(a) == 1
+          open(p, "w").write(s.replace(a, "Session::builder(environment()?)\n        .map_err(|e| e.to_string())?\n        .with_intra_op_spinning(false)\n        .map_err(|e| e.to_string())"))
+          PY
+          build --config "patch.crates-io.docling-onnx.path=\"$RUNNER_TEMP/docling-onnx\"" -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_nospin; strip kit/worker_nospin
           cp probes/parse_speed/*.py kit/
       - name: Documents
         run: |
@@ -48,9 +57,9 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
-        job: [proto, files]
+        job: [none]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -67,10 +76,4 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | sed -n 2p
           export CONTEXTUAL__PARSER__MODELS_DIR="$PWD/.models" CONTEXTUAL__LIMITS__PARSE_TIMEOUT_SECS=3000 CONTEXTUAL__LIMITS__INGEST_STALE_SECS=9000 CONTEXTUAL__RENDER__DOCX_RENDERER="$PWD/kit/renderers/wordcraft-cli" CONTEXTUAL__RENDER__PPTX_RENDERER="$PWD/kit/renderers/deckcraft-cli"
           chmod -R +x kit; D() { python3 kit/drive.py kit/parse_speed "$@"; }
-          M="--env MALLOC_MMAP_THRESHOLD_=33554432 --env MALLOC_TRIM_THRESHOLD_=2147483647 --env MALLOC_TOP_PAD_=16777216"
-          ONE="--env DOCLING_RS_PDF_THREADS=1 --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1"
-          run() { w=$1; shift; D kit/$w kit/corpus out.jsonl "$@"; python3 kit/show.py out.jsonl base | grep -A1 "LABEL $1 "; python3 kit/show.py out.jsonl base | sed -n "/LABEL $1 /,/LABEL/p" | grep KIND; }
-          case $JOB in
-          proto) run worker base; run worker_new new; run worker_new new_w2 --set PARSER__PAGE_WORKERS=2 --set PARSER__INTRA_THREADS=2 --set PARSER__OCR_SESSIONS=4;;
-          files) run worker base; run worker four_1t --at-once 4 $ONE; run worker four_1t_malloc --at-once 4 $ONE $M;;
-          esac; python3 kit/show.py out.jsonl base --files | grep ^FILE
+          true

@@ -1,0 +1,30 @@
+name: kb-measure
+# Measurements with public data. Logs show counts and times only; results leave encrypted.
+on:
+  push:
+    branches: [kb-measure]
+permissions:
+  contents: read
+concurrency:
+  group: kb-measure
+  cancel-in-progress: false
+env:
+  SOURCE: "2209c5483ebf6a096a114b64415b6586d6ddaf52"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - name: Build
+        run: |
+          rustup toolchain install > /dev/null 2>&1; cp Cargo.lock eval/kbm/Cargo.lock; cd eval/kbm
+          if ! cargo build --release > build.log 2>&1; then grep -E '^(error|warning: unused)' build.log | sort | uniq -c | head -5; tar czf - build.log | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/kit.enc"; exit 1; fi
+          tar czf - -C target/release kbm -C "$PWD" py | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/kit.enc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: kit, path: "${{ runner.temp }}/kit.enc", retention-days: 5 }

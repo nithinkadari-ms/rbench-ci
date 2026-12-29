@@ -7,12 +7,12 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure
+  group: kb-measure-2
   cancel-in-progress: false
 env:
-  SOURCE: "7c2b250f34cece5d3b0b3d605905f9779a5ddc44"
+  SOURCE: "c1058796d3d3d42f1d4b05023ae2054c4d8712b8"
   DEPS: "52537418136"
-  ENGINE: ""
+  VECTORS: "52540971627"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -40,24 +40,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: deps, path: "${{ runner.temp }}/deps.enc", retention-days: 5, compression-level: 0 }
-  vectors:
-    needs: build
-    strategy: { fail-fast: false, matrix: { part: [0, 1, 2, 3, 4, 5, 6, 7, 8] } }
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/download-artifact@v4
-        with: { name: kit, path: kit }
-      - run: |
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit/kit.enc | tar xzf - -C kit; pip install -q numpy pyarrow
-          python3 kit/py/prep_ms.py ${{ matrix.part }} v 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
-      - uses: actions/upload-artifact@v4
-        with: { name: "v0-${{ matrix.part }}", path: "v/*0.*", retention-days: 5, compression-level: 0 }
   measure:
-    needs: [build, vectors]
+    needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [acc, speed, life, files, photos] }
+      matrix: { job: [acc, speed, life, files] }
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -68,10 +55,10 @@ jobs:
         with: { name: kit, path: kit }
       - uses: actions/download-artifact@v4
         if: matrix.job == 'acc'
-        with: { pattern: v0-*, path: parts }
+        with: { pattern: v0-*, path: parts, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
       - uses: actions/download-artifact@v4
         if: matrix.job == 'speed' || matrix.job == 'life'
-        with: { name: v0-0, path: vectors }
+        with: { name: v0-0, path: vectors, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
       - name: Measure
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit/kit.enc | tar xzf - -C kit; pip install -q numpy pyarrow
@@ -82,38 +69,3 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "r-${{ matrix.job }}", path: out.enc, retention-days: 14 }
-  today:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
-      - uses: actions/cache/restore@v4
-        with: { path: .models, key: "models-${{ hashFiles('models/manifest.json') }}" }
-      - uses: actions/download-artifact@v4
-        if: env.ENGINE != ''
-        with: { name: engine, path: engine, run-id: "${{ env.ENGINE }}", github-token: "${{ github.token }}" }
-      - name: Build
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"; . "$RUNNER_TEMP/venv/bin/activate"; pip install -q numpy pyarrow openpyxl pypdfium2 pillow
-          if [ -f engine/engine.enc ]; then mkdir -p bin; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in engine/engine.enc | tar xzf - -C bin
-          else
-            pip install -q maturin==1.8.3; rustup toolchain install > /dev/null 2>&1; mkdir -p bin
-            cargo build --release -p contextual-worker --bin contextual-worker > build.log 2>&1 && maturin build --release --compatibility linux -m crates/contextual-py/Cargo.toml -o bin >> build.log 2>&1 || { grep -cE '^error' build.log; exit 1; }
-            cp target/release/contextual-worker bin/
-          fi
-          pip install -q bin/*.whl; tar czf - -C bin . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/engine.enc"
-      - uses: actions/upload-artifact@v4
-        with: { name: engine, path: "${{ runner.temp }}/engine.enc", retention-days: 5 }
-      - name: Measure
-        env: { KBM_PG: "postgres://postgres:x@localhost:5432/postgres", CONTEXTUAL_MODELS_DIR: "${{ github.workspace }}/.models" }
-        run: |
-          . "$RUNNER_TEMP/venv/bin/activate"; python scripts/fetch_models.py > /dev/null; mkdir -p out
-          docker run -d --name pg --shm-size=4g -e POSTGRES_PASSWORD=x -p 5432:5432 pgvector/pgvector:pg17 -c shared_buffers=2GB > /dev/null; sleep 8
-          K=eval/kbm/py; { python $K/prep_wiki.py wiki 100 0 && python $K/prep_docs.py docs 8 && python $K/today.py "$PWD/bin/contextual-worker" wiki/wiki.jsonl docs 100; } 2> out/errors.txt | tee out/results.jsonl | cut -c1-400; s=${PIPESTATUS[0]}
-          [ "$s" = 0 ] || { tail -1 out/errors.txt | cut -d: -f1 | cut -c1-60; exit 1; }
-      - if: always()
-        run: mkdir -p out; tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out.enc
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: r-today, path: out.enc, retention-days: 14 }

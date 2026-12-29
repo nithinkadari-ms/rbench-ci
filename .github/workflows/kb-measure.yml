@@ -7,11 +7,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-12
+  group: kb-measure-20
   cancel-in-progress: false
 env:
   SOURCE: "4f33ab8ba05e8d959f749f2210057b03b4b6d8cf"
-  DEPS: "52555138950"
+  DEPS: "52559020949"
   VECTORS: "52540971627"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -40,32 +40,24 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: deps, path: "${{ runner.temp }}/deps.enc", retention-days: 5, compression-level: 0 }
-  measure:
+  vectors:
     needs: build
-    strategy:
-      fail-fast: false
-      matrix: { job: [files] }
+    strategy: { fail-fast: false, matrix: { part: [0, 1, 2, 3, 4, 5, 6, 7, 8] } }
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
       - uses: actions/download-artifact@v4
         with: { name: kit, path: kit }
-      - uses: actions/download-artifact@v4
-        if: matrix.job == 'acc'
-        with: { pattern: v0-*, path: parts, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
-      - uses: actions/download-artifact@v4
-        if: matrix.job == 'speed' || matrix.job == 'life'
-        with: { name: v0-0, path: vectors, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
-      - name: Measure
-        run: |
+      - run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit/kit.enc | tar xzf - -C kit; pip install -q numpy pyarrow
-          if [ ${{ matrix.job }} = photos ]; then pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers; fi
-          ulimit -n 1000000 || true; python3 kit/py/run.py ${{ matrix.job }} 1000 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; exit 1; }
-      - if: always()
-        run: mkdir -p out; tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out.enc
+          python3 kit/py/prep_ms.py ${{ matrix.part }} v 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
       - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: "r-${{ matrix.job }}", path: out.enc, retention-days: 14 }
+        with: { name: "v0-${{ matrix.part }}", path: "v/*0.*", retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "v1-${{ matrix.part }}", path: "v/*1.*", retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "v2-${{ matrix.part }}", path: "v/*2.*", retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "v3-${{ matrix.part }}", path: "v/*3.*", retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "v4-${{ matrix.part }}", path: "v/*4.*", retention-days: 5, compression-level: 0 }

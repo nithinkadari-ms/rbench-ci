@@ -7,17 +7,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: parse-speed-1798610887
+  group: parse-speed-1798619694
   cancel-in-progress: false
 env:
   SOURCE: "fa57dfc8665d52c7ad73efde4725384d2adbda97"
-  KIT: ""
+  KIT: "52692157548"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
 jobs:
   build:
-    if: "'' == ''"
+    if: "'52692157548' == ''"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -30,10 +30,7 @@ jobs:
         run: |
           set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
           build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
-          gh run download 52677501385 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old;
-          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_own; strip kit/worker_own
-          crate="$RUNNER_TEMP/docling-pdf"; cp -r "$(ls -d ~/.cargo/registry/src/*/docling-pdf-2.84.0 | head -1)" "$crate"; patch -d "$crate" -p1 < probes/parse_speed/tables_together.patch > patch.log || { tail -5 patch.log; exit 1; }
-          build --config "patch.crates-io.docling-pdf.path=\"$crate\"" -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_tables; strip kit/worker_tables
+          true
           cp probes/parse_speed/*.py kit/
       - name: Documents
         run: |
@@ -53,7 +50,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        job: [lanes, bulk]
+        job: [one, bulk2]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -74,7 +71,9 @@ jobs:
           B="--set TABLES__FILE_BUDGET_MS=600000 --set FORMULAS__FILE_BUDGET_MS=1200000 --set FORMULAS__FORMULA_BUDGET_MS=300000 --set TRUST__HIDDEN_BUDGET_MS=300000 --set TRUST__TEXT_LAYER_PAGE_BUDGET_MS=40000 --set TRUST__TEXT_LAYER_DOCUMENT_BUDGET_MS=600000 --set CHARTS__FILE_BUDGET_MS=200000 --set FORMS__FILE_BUDGET_MS=200000"
           L() { echo "--env DOCLING_RS_TF_TOGETHER=$1 --env DOCLING_RS_TF_LANES=$2"; }; ONE="--set PARSER__FILE_THREADS=1 --at-once 4 --longest-first base"
           run() { w=$1; shift; D kit/$w kit/corpus out.jsonl "$@"; python3 kit/show.py out.jsonl base > show.txt; grep -A2 "LABEL $1 " show.txt; sed -n "/LABEL $1 /,/LABEL/p" show.txt | grep KIND; }
+          H="--env GLIBC_TUNABLES=glibc.malloc.hugetlb=1"; lscpu | grep -E "^(Thread|Core|Socket)"; cat /sys/kernel/mm/transparent_hugepage/enabled
           case $JOB in
-          lanes) run worker base $X; run worker_own own; run worker_tables single $(L 1 1); run worker_tables lanes2 $(L 6 2); run worker_tables lanes4 $(L 8 4) --set PARSER__OCR_SESSIONS=4;;
-          bulk) run worker base $X; run worker four_before $X --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1 --env DOCLING_RS_PDF_THREADS=1 --at-once 4 --longest-first base $B; run worker_own four_own $ONE $B; run worker_tables four_single $ONE $B $(L 1 1);;
+          one) run worker base $X; run worker huge $X $H; run worker_own own_huge $H; run worker_tables lanes2_huge $H $(L 6 2); run worker again $X;;
+          bulk2) W="$X --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1 --env DOCLING_RS_PDF_THREADS=1 --longest-first base $B"
+            run worker base $X; run worker four_before --at-once 4 $W; run worker four_huge --at-once 4 $W $H; run worker three_huge --at-once 3 $W $H; run worker_own four_own_huge $ONE $B $H;;
           esac; python3 kit/show.py out.jsonl base --files | grep ^FILE

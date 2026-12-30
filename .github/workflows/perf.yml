@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: "412945447f560441eef7d4a33767b53cafbb9243"
+  SOURCE: "6700e7c4996ba5a20bc01a7350a5be7e8185fac4"
   CARGO_TERM_COLOR: never
 jobs:
   fmt:
@@ -48,5 +48,5 @@ jobs:
         with: { shared-key: "perf-native-${{ matrix.os }}", cache-on-failure: true }
       - run: |
           cargo test --all-features --no-fail-fast -p contextual-parse -p contextual-worker --lib --test pool > test.log 2>&1 && ok=1 || ok=0
-          grep -E '^(test result|test .*FAILED|error(\[|:))|panicked at|^[^ ]+:[0-9]+:[0-9]+: error' test.log | cut -c1-240 | head -60
+          grep -E '^(test result|test .*FAILED|error(\[|:))|panicked at|^[^ ]+:[0-9]+:[0-9]+: error' test.log | cut -c1-240 | head -60; grep -A1 'panicked at' test.log | cut -c1-240 | head
           grep -E 'patience|processor_time|only_a_worker_that_hangs|timed_out' test.log | grep '^test ' | cut -c1-160; [ $ok = 1 ]

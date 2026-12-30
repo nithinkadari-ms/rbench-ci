@@ -1,0 +1,57 @@
+name: runtime comparison
+on:
+  push:
+    branches: ['rt-candle']
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      N_PAGES: '14'
+      N_CROPS: '40'
+      N_LINES: '200'
+      ITEMS: '12'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python bench/cpu.py
+      - name: build
+        run: |
+          mkdir -p bin; rustup toolchain install stable --profile minimal; rustup default stable; rustc --version
+          if [ "$RUNNER_OS" = Windows ]; then X=.exe; fi
+          if [ "$RUNNER_OS" = Linux ] && ! command -v protoc; then sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler; fi
+          if [ "$RUNNER_OS" = macOS ]; then brew install protobuf; fi
+          if [ "$RUNNER_OS" = Windows ]; then choco install protoc -y --no-progress > /dev/null; fi
+          (cd ortb && cargo build --release -q && cp target/release/ortb$X ../bin/ && ls -l target/release/ortb$X)
+          (cd candleb && cargo build --release -q && cp target/release/candleb$X ../bin/ && ls -l target/release/candleb$X) || echo CANDLE-BUILD-FAILED
+          if [ "$RUNNER_OS" = Linux ] && [ "$(uname -m)" = x86_64 ]; then (cd candleb && cargo build --release -q --features mkl --verbose && cp target/release/candleb ../bin/candleb-mkl && ls -l target/release/candleb) || echo MKL-FAILED; fi
+          if [ "$RUNNER_OS" = macOS ]; then (cd candleb && cargo build --release -q --features accelerate && cp target/release/candleb ../bin/candleb-accelerate) || echo ACCEL-FAILED; fi
+      - name: packages
+        run: pip install -q onnxruntime==1.31.0 onnx==1.24.0 numpy pillow pyarrow pypdfium2 opencv-python-headless psutil
+      - name: models
+        run: |
+          python bench/fetch_models.py bench/models.json models
+          python bench/tatr_fix.py models/tatr_structure_v1.1_fp16.onnx models/tatr_mm32.onnx
+      - name: inputs
+        run: python bench/prep.py data models
+      - name: run
+        run: mkdir -p out; python bench/rust.py models data out bin
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.os }}
+          path: out/rust.jsonl
+          retention-days: 14

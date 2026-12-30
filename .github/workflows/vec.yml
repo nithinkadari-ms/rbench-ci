@@ -1,0 +1,38 @@
+name: vec
+on:
+  push:
+    branches: [vec-one]
+permissions:
+  contents: read
+  actions: read
+env:
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  VECTORS: "52730881687"
+  QUESTIONS: "52693871856"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  build:
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { prog: [ours, us, dk, lance] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        if: matrix.prog == 'ours'
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/src }
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+      - uses: actions/cache@v4
+        if: matrix.prog != 'ours'
+        with: { path: "vb/${{ matrix.prog }}/target\n~/.cargo/registry\n~/.cargo/git", key: "vec-${{ matrix.prog }}-${{ hashFiles(format('vb/{0}/**', matrix.prog), 'vb/common/**') }}", restore-keys: "vec-${{ matrix.prog }}-" }
+      - name: Build
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1
+          [ ${{ matrix.prog }} = lance ] && { sudo apt-get install -y protobuf-compiler > /dev/null 2>&1; }
+          cd vb/${{ matrix.prog }}; t=$(date +%s)
+          cargo build --release > build.log 2>&1 || { grep -E '^(error|warning: unused)' -A12 build.log | head -150; exit 1; }
+          strip -o small target/release/${{ matrix.prog }}; echo "{\"built\": \"${{ matrix.prog }}\", \"seconds\": $(( $(date +%s) - t )), \"stripped_kb\": $(( $(stat -c %s small) / 1024 ))}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in small -out bin.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.prog }}", path: "vb/${{ matrix.prog }}/bin.enc", retention-days: 5 }

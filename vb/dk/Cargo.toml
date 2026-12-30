@@ -1,0 +1,20 @@
+[workspace]
+[package]
+name = "dk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+vb = { path = "../common" }
+half = "2.7"
+rand = "0.9.5"
+rayon = "1"
+diskann = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080" }
+diskann-utils = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080" }
+diskann-vector = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080" }
+diskann-disk = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080" }
+diskann-providers = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080" }
+diskann-inmem = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080", features = ["quantization"] }
+diskann-quantization = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080", features = ["linalg", "rayon"] }
+[profile.release]
+debug = false

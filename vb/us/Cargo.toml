@@ -1,0 +1,12 @@
+[workspace]
+[package]
+name = "us"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+vb = { path = "../common" }
+usearch = "=2.26.6"
+half = "2"
+[profile.release]
+debug = false

@@ -40,7 +40,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        part: [slow, one, two]
+        part: [final]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -81,4 +81,4 @@ jobs:
           build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker.exe kit/worker.exe
           export CONTEXTUAL__PARSER__MODELS_DIR="$(cygpath -m "$PWD")/.models"; kit/envtool.exe > settings.json; nproc
           C() { w=$1; l=$2; shift 2; python ci/perf/compare.py kit/corpus out.jsonl $l --worker kit/$w.exe --settings settings.json --first base --kinds papers,formulas,scans,mixed,slides,office-docx,office-pptx,office-xlsx "$@"; }
-          C worker base --old; C new new; C new new_slow --at-once 3 --load 4 --set parser.warm_workers=3; C worker base_slow --old --at-once 3 --load 4 --set parser.warm_workers=3
+          C worker base --old; C new new; C new new_slow --at-once 3 --load 4 --set parser.warm_workers=3 --first new

@@ -8,5 +8,6 @@ C() { w=$1; l=$2; shift 2; python3 ci/perf/compare.py kit/corpus out.jsonl $l --
 case $1 in
 one) C worker base --old; C new new; C worker again --old;;
 two) C worker base --old; C new new_two --at-once 2; C new new_four --at-once 4 --set parser.warm_workers=4; C new new_four_1t --at-once 4 --set parser.warm_workers=4 --set parser.file_threads=1;;
+final) C worker base --old; C new new; C new new_slow --at-once 4 --load 4 --set parser.warm_workers=4;;
 slow) C worker base --old; C worker base_slow --old --at-once 4 --load 4 --set parser.warm_workers=4; C new new_slow --at-once 4 --load 4 --set parser.warm_workers=4;;
 esac

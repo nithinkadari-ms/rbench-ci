@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: "ecaacbe1fd89084b690becc03f9ca45412a8fe57"
+  SOURCE: "412945447f560441eef7d4a33767b53cafbb9243"
   CARGO_TERM_COLOR: never
 jobs:
   fmt:
@@ -30,13 +30,13 @@ jobs:
           print(len(out), "places")
           for p, n, a, b, w in out: print(f"{p}:{n} -{a} +{b} widths {' '.join(w)}")
           PY
-  lint:
+  native:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    timeout-minutes: 90
+        os: [macos-latest]
+    timeout-minutes: 120
     defaults: { run: { shell: bash } }
     env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" }
     steps:
@@ -45,6 +45,8 @@ jobs:
         with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
       - run: rustup toolchain install > /dev/null 2>&1
       - uses: Swatinem/rust-cache@v2
-        with: { shared-key: "perf-lint-${{ matrix.os }}", cache-on-failure: true }
+        with: { shared-key: "perf-native-${{ matrix.os }}", cache-on-failure: true }
       - run: |
-          cargo clippy --keep-going -p contextual-parse -p contextual-textcode -p contextual-worker --all-targets --all-features --message-format=short -- -D warnings > clippy.log 2>&1 && echo clean || { grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' clippy.log | sort -u | cut -c1-260 | head -120; grep -E '^error' clippy.log | sort -u | head; exit 1; }
+          cargo test --all-features --no-fail-fast -p contextual-parse -p contextual-worker --lib --test pool > test.log 2>&1 && ok=1 || ok=0
+          grep -E '^(test result|test .*FAILED|error(\[|:))|panicked at|^[^ ]+:[0-9]+:[0-9]+: error' test.log | cut -c1-240 | head -60
+          grep -E 'patience|processor_time|only_a_worker_that_hangs|timed_out' test.log | grep '^test ' | cut -c1-160; [ $ok = 1 ]

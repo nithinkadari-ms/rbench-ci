@@ -1,0 +1,15 @@
+machine(); fetch([0]); ours("truth", "-", 7080, "truth0.u32", must=True); pg_start(); ours("load", 0, must=True)
+S = {"VB_DO": "speed"}
+ours("exact", 1, env=S); ours("first", 3000, 1); ours("variant", "mean", 3000, 1); ours("variant", "mean8", 3000, 1); ours("first", 1500, 1, env=S); ours("run", 1500, 1); ours("run", 3000, 1); cold(lambda env: ours("run", 1500, 1, env=env))
+for c in ("f16-16-128", "f16-32-256", "i8-16-128", "i8-32-256", "b1-16-128"): us("build", c, 0)
+for c, efs in (("f16-16-128", (100, 200, 400, 800)), ("f16-32-256", (100, 200, 400, 800, 1600)), ("i8-16-128", (200, 400)), ("i8-32-256", (200, 400, 800))):
+    for ef in efs: us("run", c, 1, ef, 100)
+us("run", "f16-32-256", 1, 400, 100, env={"VB_VIEW": "1"}); drop(); us("run", "f16-32-256", 1, 400, 100, env={"VB_DO": "cold"})
+us("run", "i8-32-256", 1, 800, 1500); us("run", "i8-32-256", 1, 800, 200, "look")
+us("run", "b1-16-128", 1, 1500, 3000, "scan"); us("run", "b1-16-128", 1, 1500, 1500, "scan", "look"); us("run", "b1-16-128", 1, 3000, 3000); us("run", "b1-16-128", 1, 6000, 1500)
+subprocess.run("rm -rf ix/us-*", shell=True)
+for b, l in ((1, "full"), (1, "four"), (2, "full"), (4, "full"), (4, "same")): dk("codes", b, 1, 3000, l)
+dk("mem", "f16-64-200", 1, "100,200,400,800"); dk("mem", "s1-64-200", 1, "200,400,800,1500"); dk("mem", "s4-64-200", 1, "100,200,400,800")
+dk("disk-build", "64-200-384", 0)
+for l, cached in ((100, 0), (200, 0), (400, 0), (800, 0), (400, 60000)): dk("disk", "64-200-384", 1, l, 4, cached)
+drop(); dk("disk", "64-200-384", 1, 400, 4, 0, env={"VB_DO": "cold"})

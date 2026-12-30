@@ -185,6 +185,55 @@ fn scan(c: &Codes, layout: QueryLayout, q: &[f32], k: usize) -> Result<Vec<(f32,
     Ok(near)
 }
 
+/// The same 1-bit codes read twice: the bits alone by bit distance, then the nearest of them with the question in full numbers.
+struct Twice {
+    quant: Box<dyn iface::Quantizer>,
+    bits: Vec<[u64; DIMS / 64]>,
+    rest: Vec<u8>,
+    size: usize,
+}
+
+fn twice(set: usize) -> Result<Twice> {
+    let (quant, all, size) = codes(1, set)?;
+    let head = DIMS / 8;
+    let bits = all.chunks_exact(size).map(|c| std::array::from_fn(|i| u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap()))).collect();
+    let rest = all.chunks_exact(size).flat_map(|c| c[head..].iter().copied()).collect();
+    Ok(Twice { quant, bits, rest, size })
+}
+
+fn find_twice(t: &Twice, q: &[f32], first: usize, k: usize) -> Result<Vec<(f32, u32)>> {
+    let head = DIMS / 8;
+    let mut own = vec![0u8; t.size];
+    t.quant.compress(q, OpaqueMut::new(&mut own), ScopedAllocator::global()).map_err(|e| anyhow!("{e}"))?;
+    let own: [u64; DIMS / 64] = std::array::from_fn(|i| u64::from_le_bytes(own[i * 8..i * 8 + 8].try_into().unwrap()));
+    let mut count = [0u32; DIMS + 1];
+    let far: Vec<u16> = t.bits.iter().map(|b| {
+        let d = b.iter().zip(&own).map(|(x, y)| (x ^ y).count_ones()).sum::<u32>();
+        count[d as usize] += 1;
+        d as u16
+    }).collect();
+    let mut seen = 0usize;
+    let cut = count.iter().position(|n| { seen += *n as usize; seen >= first }).unwrap_or(DIMS);
+    let one = t.quant.fused_query_computer(q, QueryLayout::FullPrecision, false, GlobalAllocator, ScopedAllocator::global())?;
+    let tail = t.size - head;
+    let mut whole = vec![0u8; t.size];
+    let mut near = Vec::with_capacity(first + 500);
+    for (i, d) in far.iter().enumerate() {
+        if usize::from(*d) <= cut {
+            for (to, x) in whole[..head].chunks_exact_mut(8).zip(&t.bits[i]) {
+                to.copy_from_slice(&x.to_le_bytes());
+            }
+            whole[head..].copy_from_slice(&t.rest[i * tail..(i + 1) * tail]);
+            near.push((one.evaluate_similarity(Opaque::new(&whole))?, i as u32));
+        }
+    }
+    if near.len() > k {
+        near.select_nth_unstable_by(k, |a, b| a.0.total_cmp(&b.0));
+        near.truncate(k);
+    }
+    Ok(near)
+}
+
 type OnDisk = DiskIndexSearcher<AdHoc<f32>, DiskVertexProviderFactory<AdHoc<f32>, AlignedFileReaderFactory>>;
 
 fn disk_open(cfg: &str, set: usize, cached: usize) -> Result<OnDisk> {
@@ -227,6 +276,25 @@ fn main() -> Result<()> {
                 let mut near = Vec::new();
                 for (s, x) in all.iter().enumerate() {
                     near.extend(scan(x, layout, q, k)?.into_iter().map(|x| (x.0, x.1 + (s * ROWS) as u32)));
+                }
+                let ids = merge(near, k);
+                match &second {
+                    Some(l) => l.best(q, &ids, 100),
+                    None => Ok(ids),
+                }
+            })?;
+        }
+        // twice SETS FIRST K [look]
+        "twice" => {
+            let (sets, first, k) = (num(&a, 1, 1), num(&a, 2, 3000), num(&a, 3, 400));
+            let look = a.iter().any(|x| x == "look");
+            let all: Vec<Twice> = (0..sets).map(twice).collect::<Result<_>>()?;
+            reset_peak();
+            let second = if look { Some(Look::open(4)?) } else { None };
+            measure(json!({"lib": "diskann codes", "bits": 1, "read_twice": first, "k": k, "second_look": look}), sets, k, Instant::now(), &|q, k| {
+                let mut near = Vec::new();
+                for (s, x) in all.iter().enumerate() {
+                    near.extend(find_twice(x, q, first, k)?.into_iter().map(|x| (x.0, x.1 + (s * ROWS) as u32)));
                 }
                 let ids = merge(near, k);
                 match &second {

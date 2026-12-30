@@ -10,10 +10,10 @@ env:
   GH_TOKEN: ${{ github.token }}
   VECTORS: "52730881687"
   QUESTIONS: "52693871856"
-  BINS: "ours:52735987773 us:52733340177 dk:52733959951"
+  BINS: "ours:52735987773 us:52733340177 dk:52738050660"
 jobs:
   measure:
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [one_b] } }
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [smoke_d] } }
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:

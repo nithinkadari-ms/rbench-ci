@@ -1,0 +1,58 @@
+[
+ {
+  "os": "ubuntu-24.04",
+  "tag": "r1",
+  "conf": "rep.json",
+  "groups": "",
+  "limit": "130"
+ },
+ {
+  "os": "ubuntu-24.04",
+  "tag": "r2",
+  "conf": "rep.json",
+  "groups": "",
+  "limit": "130"
+ },
+ {
+  "os": "macos-15",
+  "tag": "r1",
+  "conf": "rep.json",
+  "groups": "",
+  "limit": "130"
+ },
+ {
+  "os": "ubuntu-24.04-arm",
+  "tag": "r1",
+  "conf": "rep.json",
+  "groups": "",
+  "limit": "130"
+ },
+ {
+  "os": "macos-15",
+  "tag": "lay",
+  "conf": "lay.json",
+  "groups": "",
+  "limit": "110"
+ },
+ {
+  "os": "windows-2025",
+  "tag": "r1",
+  "conf": "rep.json",
+  "groups": "",
+  "limit": "130"
+ },
+ {
+  "os": "ubuntu-24.04",
+  "tag": "r3",
+  "conf": "rep.json",
+  "groups": "",
+  "limit": "130"
+ },
+ {
+  "os": "ubuntu-24.04",
+  "tag": "lay",
+  "conf": "lay.json",
+  "groups": "",
+  "limit": "110"
+ }
+]

@@ -13,7 +13,7 @@ env:
   CARGO_INCREMENTAL: "0"
 jobs:
   build:
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { prog: [dk] } }
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { prog: [ours] } }
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

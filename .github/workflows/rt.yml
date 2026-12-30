@@ -1,0 +1,77 @@
+name: runtime comparison
+on:
+  push:
+    branches: ['rt-eptest']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      m: ${{ steps.p.outputs.m }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: echo "m=$(python3 -c "import json;print(json.dumps(json.load(open('bench/matrix.json'))))")" >> "$GITHUB_OUTPUT"
+  bench:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.m) }}
+    name: ${{ matrix.os }} ${{ matrix.tag }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      N_PAGES: ${{ matrix.n_pages || '220' }}
+      N_CROPS: ${{ matrix.n_crops || '210' }}
+      N_LINES: ${{ matrix.n_lines || '700' }}
+      GROUPS_: ${{ matrix.groups }}
+      LIMIT_MIN: ${{ matrix.limit || '300' }}
+      REC_DICT: models/ocr_rec_v6_dict.txt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python bench/cpu.py
+      - name: packages
+        run: |
+          pip install -q onnxruntime==1.31.0 openvino==2026.5.1 onnx==1.24.0 numpy pillow pyarrow pypdfium2 opencv-python-headless psutil
+          pip install -q --no-deps --target pkgs/ort132 onnxruntime==1.32.0
+          if [ "${{ matrix.ovep }}" = "1" ]; then pip install -q --no-deps --target pkgs/ovep onnxruntime-openvino==1.24.1 || true; fi
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libmimalloc2.0 libjemalloc2
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.wheel }}
+          run-id: ${{ matrix.wrun }}
+          github-token: ${{ github.token }}
+          path: wh
+      - run: |
+          find wh -type f | head -20; mkdir -p solibs; find wh -name '*.so*' -exec cp {} solibs/ \;
+          pip install -q --no-deps --target pkgs/custom $(find wh -name '*.whl' | head -1)
+          du -sh pkgs/custom; ls -l pkgs/custom/onnxruntime/capi | head -20; ls -l solibs
+          LD_LIBRARY_PATH=$PWD/solibs PYTHONPATH=pkgs/custom python -c "import onnxruntime as o;print(o.__version__,o.get_available_providers())"
+      - name: models
+        run: |
+          python bench/fetch_models.py bench/models.json models
+          python bench/tatr_fix.py models/tatr_structure_v1.1_fp16.onnx models/tatr_mm32.onnx
+      - name: inputs
+        run: python bench/prep.py data models
+      - name: run
+        run: python bench/run.py bench/${{ matrix.conf }} models data out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ matrix.os }}-${{ matrix.tag }}
+          path: |
+            out/results.jsonl
+            data/info.json
+          retention-days: 14

@@ -1,0 +1,88 @@
+{
+ "groups": [
+  "layout_int8",
+  "layout_fp32",
+  "det",
+  "rec",
+  "cls",
+  "pic",
+  "orient",
+  "tatr",
+  "tf",
+  "mfr"
+ ],
+ "arms": {
+  "base": {},
+  "cbase": {
+   "pkg": "custom"
+  },
+  "xnn": {
+   "pkg": "custom",
+   "opt": {
+    "xnn": 1
+   }
+  },
+  "dnnl": {
+   "pkg": "custom",
+   "opt": {
+    "providers": [
+     [
+      "DnnlExecutionProvider",
+      {}
+     ],
+     "CPUExecutionProvider"
+    ]
+   }
+  },
+  "acl": {
+   "pkg": "custom",
+   "opt": {
+    "providers": [
+     [
+      "ACLExecutionProvider",
+      {}
+     ],
+     "CPUExecutionProvider"
+    ]
+   }
+  },
+  "xnn2": {
+   "pkg": "custom",
+   "opt": {
+    "xnn": 2
+   }
+  }
+ },
+ "acc": [
+  "base",
+  "dnnl",
+  "xnn"
+ ],
+ "time": [
+  "base",
+  "cbase",
+  "dnnl",
+  "xnn",
+  "xnn2"
+ ],
+ "sweep": [],
+ "threads": [
+  4
+ ],
+ "pair": [],
+ "pair_arms": [],
+ "rounds": 1,
+ "n": {
+  "layout_int8": 10,
+  "layout_fp32": 8,
+  "det": 8,
+  "rec": 30,
+  "cls": 40,
+  "pic": 60,
+  "orient": 60,
+  "tatr": 12,
+  "tf": 6,
+  "mfr": 5
+ },
+ "skip": []
+}

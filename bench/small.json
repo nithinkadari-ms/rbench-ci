@@ -1,0 +1,411 @@
+{
+ "arms": {
+  "base": {},
+  "base2": {},
+  "ort132": {
+   "pkg": "ort132"
+  },
+  "ov": {
+   "engine": "ov"
+  },
+  "ov32": {
+   "engine": "ov",
+   "opt": {
+    "cfg": {
+     "INFERENCE_PRECISION_HINT": "f32"
+    }
+   },
+   "acc_n": {
+    "tf": 50,
+    "mfr": 40
+   }
+  },
+  "ov32ht": {
+   "engine": "ov",
+   "opt": {
+    "cfg": {
+     "INFERENCE_PRECISION_HINT": "f32",
+     "ENABLE_HYPER_THREADING": true
+    }
+   }
+  },
+  "arena": {
+   "opt": {
+    "arena": 1
+   }
+  },
+  "nomempat": {
+   "opt": {
+    "mempat": 0
+   }
+  },
+  "spin0": {
+   "opt": {
+    "cfg": {
+     "session.intra_op.allow_spinning": "0"
+    }
+   }
+  },
+  "spin500": {
+   "opt": {
+    "cfg": {
+     "session.intra_op.spin_duration_us": "500"
+    }
+   }
+  },
+  "ext": {
+   "opt": {
+    "level": "ext"
+   }
+  },
+  "basic": {
+   "opt": {
+    "level": "basic"
+   }
+  },
+  "prepack0": {
+   "opt": {
+    "cfg": {
+     "session.disable_prepacking": "1"
+    }
+   }
+  },
+  "dyn4": {
+   "opt": {
+    "cfg": {
+     "session.dynamic_block_base": "4"
+    }
+   }
+  },
+  "stockmalloc": {
+   "only": [
+    "linux"
+   ],
+   "stockmalloc": 1
+  },
+  "mmap32": {
+   "only": [
+    "linux"
+   ],
+   "env": {
+    "MALLOC_MMAP_THRESHOLD_": "33554432"
+   }
+  },
+  "thp": {
+   "only": [
+    "linux"
+   ],
+   "env": {
+    "GLIBC_TUNABLES": "glibc.malloc.hugetlb=1"
+   }
+  },
+  "bf16": {
+   "only": [
+    "aarch64",
+    "arm64"
+   ],
+   "opt": {
+    "cfg": {
+     "mlas.enable_gemm_fastmath_arm64_bfloat16": "1"
+    }
+   }
+  },
+  "nokleidi": {
+   "only": [
+    "aarch64",
+    "arm64"
+   ],
+   "opt": {
+    "cfg": {
+     "mlas.disable_kleidiai": "1"
+    }
+   }
+  },
+  "rawtatr": {
+   "only": [
+    "linux-aarch64"
+   ],
+   "groups": [
+    "tatr"
+   ],
+   "opt": {
+    "raw_tatr": 1
+   }
+  },
+  "batch2": {
+   "groups": [
+    "layout_int8",
+    "layout_fp32"
+   ],
+   "opt": {
+    "batch": 2
+   }
+  },
+  "batch4": {
+   "groups": [
+    "layout_int8",
+    "layout_fp32"
+   ],
+   "opt": {
+    "batch": 4
+   }
+  },
+  "dec2": {
+   "groups": [
+    "tf"
+   ],
+   "opt": {
+    "dec_threads": 2
+   }
+  },
+  "dec1": {
+   "groups": [
+    "mfr"
+   ],
+   "opt": {
+    "dec_threads": 1
+   }
+  },
+  "cached": {
+   "opt": {
+    "cache": 1
+   }
+  },
+  "ovcached": {
+   "engine": "ov",
+   "opt": {
+    "cache": 1,
+    "cfg": {
+     "INFERENCE_PRECISION_HINT": "f32"
+    }
+   }
+  },
+  "ovperf": {
+   "engine": "ov",
+   "opt": {
+    "perf": 1,
+    "cfg": {
+     "INFERENCE_PRECISION_HINT": "f32"
+    }
+   }
+  },
+  "arena_dev": {
+   "opt": {
+    "arena": 1,
+    "devinit": 1
+   }
+  },
+  "arenashrink": {
+   "opt": {
+    "arena": 1,
+    "shrink": 1
+   }
+  },
+  "envarena": {
+   "opt": {
+    "envarena": 1
+   }
+  },
+  "envsame": {
+   "opt": {
+    "envarena": 2
+   }
+  },
+  "envshrink": {
+   "opt": {
+    "envarena": 1,
+    "shrink": 1
+   }
+  },
+  "pool": {
+   "opt": {
+    "pool": 1
+   }
+  },
+  "spinstop": {
+   "opt": {
+    "cfg": {
+     "session.force_spinning_stop": "1"
+    }
+   }
+  },
+  "combo": {
+   "opt": {
+    "envarena": 2,
+    "pool": 1
+   }
+  },
+  "thp32": {
+   "only": [
+    "linux"
+   ],
+   "env": {
+    "GLIBC_TUNABLES": "glibc.malloc.hugetlb=1",
+    "MALLOC_MMAP_THRESHOLD_": "33554432",
+    "MALLOC_TOP_PAD_": "67108864"
+   }
+  },
+  "mimalloc": {
+   "only": [
+    "linux"
+   ],
+   "env": {
+    "LD_PRELOAD": "libmimalloc.so.2"
+   }
+  },
+  "jemalloc": {
+   "only": [
+    "linux"
+   ],
+   "env": {
+    "LD_PRELOAD": "libjemalloc.so.2"
+   }
+  },
+  "spin0thp": {
+   "only": [
+    "linux"
+   ],
+   "env": {
+    "GLIBC_TUNABLES": "glibc.malloc.hugetlb=1"
+   },
+   "opt": {
+    "cfg": {
+     "session.intra_op.allow_spinning": "0"
+    }
+   }
+  },
+  "spin0arena": {
+   "opt": {
+    "arena": 1,
+    "cfg": {
+     "session.intra_op.allow_spinning": "0"
+    }
+   }
+  },
+  "spin0envshrink": {
+   "opt": {
+    "envarena": 1,
+    "shrink": 1,
+    "cfg": {
+     "session.intra_op.allow_spinning": "0"
+    }
+   }
+  },
+  "spin0dec1": {
+   "groups": [
+    "mfr"
+   ],
+   "opt": {
+    "dec_threads": 1,
+    "cfg": {
+     "session.intra_op.allow_spinning": "0"
+    }
+   }
+  },
+  "mixov": {
+   "engine": "ort",
+   "opt": {
+    "mix": [
+     "det",
+     "layout_fp32"
+    ],
+    "cfg": {}
+   }
+  }
+ },
+ "skip": [
+  [
+   "aarch64",
+   "layout_int8",
+   "ov3"
+  ],
+  [
+   "darwin",
+   "layout_int8",
+   "ov3"
+  ],
+  [
+   "aarch64",
+   "layout_int8",
+   "ovc"
+  ],
+  [
+   "darwin",
+   "layout_int8",
+   "ovc"
+  ],
+  [
+   "aarch64",
+   "layout_int8",
+   "ov"
+  ],
+  [
+   "aarch64",
+   "layout_fp32",
+   "ovc"
+  ]
+ ],
+ "rounds": 2,
+ "n": {
+  "page_digital": 24,
+  "page_scan": 16,
+  "layout_int8": 12,
+  "layout_fp32": 8,
+  "det": 10,
+  "rec": 30,
+  "cls": 40,
+  "pic": 60,
+  "orient": 60,
+  "tatr": 12,
+  "tf": 8,
+  "mfr": 5
+ },
+ "threads": [
+  4,
+  2
+ ],
+ "pair": [
+  4,
+  2
+ ],
+ "groups": [
+  "det",
+  "rec",
+  "cls",
+  "pic",
+  "orient"
+ ],
+ "acc": [
+  "base",
+  "base2",
+  "spin0thp",
+  "spin0arena",
+  "ext",
+  "ov32",
+  "ov"
+ ],
+ "time": [
+  "base",
+  "spin0",
+  "thp",
+  "spin0thp",
+  "arena",
+  "ext",
+  "ov32",
+  "spin0arena",
+  "ovperf",
+  "stockmalloc"
+ ],
+ "sweep": [
+  "base",
+  "spin0",
+  "ov32",
+  "spin0thp"
+ ],
+ "pair_arms": [
+  "base",
+  "spin0",
+  "ov32",
+  "spin0thp"
+ ]
+}

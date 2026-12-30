@@ -1,0 +1,20 @@
+[
+ {
+  "os": "ubuntu-24.04",
+  "tag": "dnnlxnn",
+  "conf": "ep_dnnlxnn.json",
+  "groups": "",
+  "limit": "150",
+  "wheel": "wheel-dnnlxnn",
+  "wrun": "52677157982"
+ },
+ {
+  "os": "ubuntu-24.04-arm",
+  "tag": "xnnacl",
+  "conf": "ep_xnnacl.json",
+  "groups": "",
+  "limit": "150",
+  "wheel": "wheel-xnnacl",
+  "wrun": "52588454079"
+ }
+]

@@ -203,6 +203,62 @@ fn twice(set: usize) -> Result<Twice> {
     Ok(Twice { quant, bits, rest, size })
 }
 
+/// The codes read twice as a living index: rows are added with the centre fixed at the start, deleted files are hidden in
+/// Postgres and their codes dropped.
+struct Living {
+    held: std::sync::RwLock<(Twice, Vec<u32>)>,
+    look: Look,
+    first: usize,
+    k: usize,
+}
+
+impl Live for Living {
+    fn search(&self, q: &[f32], k: usize) -> Result<Vec<u32>> {
+        let ids: Vec<u32> = {
+            let held = self.held.read().unwrap();
+            let mut near = find_twice(&held.0, q, self.first, self.k)?;
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            near.into_iter().map(|x| held.1[x.1 as usize]).collect()
+        };
+        self.look.best(q, &ids, k)
+    }
+    fn add(&self, from: usize, to: usize, v: &Vectors) -> Result<()> {
+        let mut held = self.held.write().unwrap();
+        for i in from..to {
+            let size = held.0.size;
+            let mut c = vec![0u8; size];
+            held.0.quant.compress(v.row(i), OpaqueMut::new(&mut c), ScopedAllocator::global()).map_err(|e| anyhow!("{e}"))?;
+            held.0.bits.push(std::array::from_fn(|j| u64::from_le_bytes(c[j * 8..j * 8 + 8].try_into().unwrap())));
+            held.0.rest.extend_from_slice(&c[DIMS / 8..]);
+            held.1.push(i as u32);
+        }
+        Ok(())
+    }
+    fn delete(&self, files: &[usize]) -> Result<()> {
+        let mut c = pg()?;
+        for f in files {
+            c.batch_execute(&format!("UPDATE files SET status = 'deleted' WHERE id = '{}'", file_id(0, *f)))?;
+        }
+        let gone: std::collections::HashSet<u32> = files.iter().map(|f| *f as u32).collect();
+        let mut held = self.held.write().unwrap();
+        let (t, places) = &mut *held;
+        let tail = t.size - DIMS / 8;
+        let mut to = 0;
+        for i in 0..places.len() {
+            if !gone.contains(&(places[i] / PER_FILE as u32)) {
+                t.bits[to] = t.bits[i];
+                t.rest.copy_within(i * tail..(i + 1) * tail, to * tail);
+                places[to] = places[i];
+                to += 1;
+            }
+        }
+        t.bits.truncate(to);
+        t.rest.truncate(to * tail);
+        places.truncate(to);
+        Ok(())
+    }
+}
+
 fn find_twice(t: &Twice, q: &[f32], first: usize, k: usize) -> Result<Vec<(f32, u32)>> {
     let head = DIMS / 8;
     let mut own = vec![0u8; t.size];
@@ -340,6 +396,18 @@ fn main() -> Result<()> {
                 }
                 Ok(merge(near, k))
             })?;
+        }
+        // life-twice FIRST K QUESTIONS   the centre comes from the first 20,000 rows
+        "life-twice" => {
+            let n = num(&a, 3, 1000);
+            let mut t = twice(0)?;
+            let start = rows() - 1_020;
+            t.bits.truncate(start);
+            let tail = t.size - DIMS / 8;
+            t.rest.truncate(start * tail);
+            let (first, k) = (num(&a, 1, 6000), num(&a, 2, 500));
+            let living = Living { held: std::sync::RwLock::new((t, (0..start as u32).collect())), look: Look::open(4)?, first, k };
+            life(json!({"lib": "diskann codes", "cfg": "read twice", "k": k}), &living, &exact_by_file(n), n)?;
         }
         "life" => {
             let n = num(&a, 3, 1000);

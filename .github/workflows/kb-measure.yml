@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-72
+  group: kb-measure-73
   cancel-in-progress: false
 env:
   SOURCE: "66665bf7acb76e28e881b1b0c0fc7e217566b276"
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [cands.1, cands.2, cands.3, wait.1, wait.2] }
+      matrix: { job: [cands.1, wait.1, wait.2] }
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:

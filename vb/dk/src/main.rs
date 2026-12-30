@@ -11,6 +11,7 @@ use diskann_disk::data_model::{AdHoc, CachingStrategy};
 use diskann_disk::disk_index_build_parameter::DISK_SECTOR_LEN;
 use diskann_disk::search::provider::disk_provider::DiskIndexSearcher;
 use diskann_disk::search::provider::disk_vertex_provider_factory::DiskVertexProviderFactory;
+use diskann_disk::search::provider::aligned_file_reader::AlignedFileReaderFactory;
 use diskann_disk::search::search_mode::SearchMode;
 use diskann_disk::storage::DiskIndexWriter;
 use diskann_disk::storage::disk_index_reader::DiskIndexReader;
@@ -23,7 +24,7 @@ use diskann_quantization::algorithms::transforms::{TargetDim, TransformKind};
 use diskann_quantization::alloc::{GlobalAllocator, ScopedAllocator};
 use diskann_quantization::spherical::iface::{self, Opaque, OpaqueMut, QueryLayout};
 use diskann_quantization::spherical::{PreScale, SphericalQuantizer};
-use diskann_utils::views::rowmajor;
+use diskann_utils::views::rowmajor::{self, Matrix};
 use diskann_vector::PreprocessedDistanceFunction;
 use diskann_vector::distance::Metric;
 use half::f16;
@@ -184,7 +185,7 @@ fn scan(c: &Codes, layout: QueryLayout, q: &[f32], k: usize) -> Result<Vec<(f32,
     Ok(near)
 }
 
-type OnDisk = DiskIndexSearcher<AdHoc<f32>, DiskVertexProviderFactory>;
+type OnDisk = DiskIndexSearcher<AdHoc<f32>, DiskVertexProviderFactory<AdHoc<f32>, AlignedFileReaderFactory>>;
 
 fn disk_open(cfg: &str, set: usize, cached: usize) -> Result<OnDisk> {
     let at = format!("ix/dk-{cfg}-{set}");

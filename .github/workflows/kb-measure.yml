@@ -7,11 +7,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-71
+  group: kb-measure-72
   cancel-in-progress: false
 env:
   SOURCE: "66665bf7acb76e28e881b1b0c0fc7e217566b276"
-  DEPS: "52677411788"
+  DEPS: "52693802421"
   VECTORS: "52563615974"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [accfew, fivefew] }
+      matrix: { job: [cands.1, cands.2, cands.3, wait.1, wait.2] }
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:

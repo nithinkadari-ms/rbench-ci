@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: cb67023, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, sparse-checkout: eval/kbm/py }
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, sparse-checkout: eval/kbm/py }
       - run: |
           [ -n "$ARTIFACT_KEY" ] || { echo "no key"; exit 1; }
           pip install -q numpy pyarrow

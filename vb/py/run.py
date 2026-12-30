@@ -55,7 +55,8 @@ def killed(prog, times, *args):
     """Starts a writer, kills it at a random moment, looks what is left. The first copy is put back when it no longer opens."""
     keep = "ix/keep"; r = random.Random(5); prog_cmd = {"us": ["bin/us"], "lance": ["bin/lance"], "fa": [py, f"{here}/fa.py"]}[prog]; cfg = args[0]
     live = {"us": f"ix/us-{cfg}-9.usearch", "lance": f"ix/lance-{cfg}-9", "fa": f"ix/fa-{cfg}-9.faiss"}[prog]
-    subprocess.run(f"rm -rf {keep}; cp -r {live} {keep}", shell=True, check=True); broken = 0; saving = 0
+    subprocess.run(f"rm -rf {keep}; cp -r {live} {keep}", shell=True, check=True); broken = 0; saving = 0; count = lambda: sum(1 for _ in open("out/results.jsonl"))
+    before = count(); subprocess.run([*prog_cmd, "after", *args], stderr=subprocess.DEVNULL); base = [json.loads(l) for l in open("out/results.jsonl")][before:][-1]["state"]["of_200_rows_found"]
     for i in range(times):
         p = subprocess.Popen([*prog_cmd, "writer", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         want = r.randrange(1, 4); last = ""
@@ -64,7 +65,7 @@ def killed(prog, times, *args):
             want -= last == "saving"
         time.sleep(r.random() * float(os.environ.get("KILL_WITHIN", "0.5"))); p.kill(); p.wait()
         saving += 1; before = sum(1 for _ in open("out/results.jsonl")); subprocess.run([*prog_cmd, "after", *args], stderr=subprocess.DEVNULL)
-        new = [json.loads(l) for l in open("out/results.jsonl")][before:]; ok = bool(new) and new[-1]["state"].get("opens") and new[-1]["state"].get("of_200_rows_found", 0) > 150
+        new = [json.loads(l) for l in open("out/results.jsonl")][before:]; ok = bool(new) and new[-1]["state"].get("opens") and new[-1]["state"].get("of_200_rows_found", 0) >= 0.95 * base
         if not ok: broken += 1; subprocess.run(f"rm -rf {live}; cp -r {keep} {live}", shell=True, check=True)
     note(step="kills", program=prog, args=list(args), kills=times, no_longer_usable=broken); subprocess.run(f"rm -rf {keep} {live}", shell=True)
 exec(open(os.path.join(here, "plans", sys.argv[1] + ".py")).read())

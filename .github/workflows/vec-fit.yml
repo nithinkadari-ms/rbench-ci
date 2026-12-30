@@ -19,7 +19,7 @@ jobs:
           case "$RUNNER_OS" in Linux) sudo apt-get update > /dev/null; sudo apt-get install -y protobuf-compiler libopenblas-dev liblapack-dev > /dev/null;; macOS) brew install protobuf libomp openblas > /dev/null 2>&1;; Windows) choco install protoc -y > /dev/null 2>&1;; esac; true
       - name: Build and run
         run: |
-          uname -sm
+          set +e; uname -sm
           for p in none us dk dkdisk lance faiss; do
             t=$(date +%s); ( cd $p; cargo build --release > build.log 2>&1 ); code=$?; b=$(( $(date +%s) - t )); f=$p/target/release/$p; [ "$RUNNER_OS" = Windows ] && f=$f.exe
             if [ $code = 0 ]; then ( cd $p; ../$f > run.log 2>&1 ); echo "$RUNNER_OS $RUNNER_ARCH $p: built in $b s, $(( $(wc -c < $f) / 1024 )) KB, run exit $?, crates $(grep -c '^name = ' $p/Cargo.lock); $(tail -1 $p/run.log | cut -c1-200)"; else echo "$RUNNER_OS $RUNNER_ARCH $p: NOT BUILT after $b s"; grep -E "^error|error:|fatal error|CMake Error|Could NOT" -A3 $p/build.log | head -14 | cut -c1-220; fi; rm -rf $p/target

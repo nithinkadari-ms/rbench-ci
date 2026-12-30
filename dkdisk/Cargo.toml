@@ -1,0 +1,14 @@
+[workspace]
+[package]
+name = "dkdisk"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+diskann = "=0.64.0"
+diskann-disk = "=0.64.0"
+diskann-providers = "=0.64.0"
+diskann-utils = "=0.64.0"
+diskann-vector = "=0.64.0"
+[profile.release]
+debug = false
+strip = true

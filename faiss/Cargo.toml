@@ -1,0 +1,10 @@
+[workspace]
+[package]
+name = "faiss"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+faiss = { version = "=0.13.0", features = ["static"] }
+[profile.release]
+debug = false
+strip = true

@@ -1,0 +1,10 @@
+[workspace]
+[package]
+name = "us"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+usearch = "=2.26.6"
+[profile.release]
+debug = false
+strip = true

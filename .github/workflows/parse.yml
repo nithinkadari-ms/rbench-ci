@@ -7,17 +7,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: parse-speed-1798619694
+  group: parse-speed-1798626190
   cancel-in-progress: false
 env:
   SOURCE: "fa57dfc8665d52c7ad73efde4725384d2adbda97"
-  KIT: "52692157548"
+  KIT: ""
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
 jobs:
   build:
-    if: "'52692157548' == ''"
+    if: "'' == ''"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -30,7 +30,19 @@ jobs:
         run: |
           set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
           build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
-          true
+          gh run download 52692157548 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old
+          cargo fetch --locked > /dev/null 2>&1; pdf="$RUNNER_TEMP/docling-pdf"; onnx="$RUNNER_TEMP/docling-onnx"; from() { ls -d ~/.cargo/registry/src/*/$1-2.84.0 | head -1; }
+          cp -r "$(from docling-pdf)" "$pdf"; patch -d "$pdf" -p1 < probes/parse_speed/tables_together.patch > patch.log || { tail -5 patch.log; exit 1; }
+          cp -r "$(from docling-onnx)" "$onnx"
+          python3 - "$onnx/src/lib.rs" <<'PY'
+          import sys
+          p = sys.argv[1]; s = open(p).read(); a = "Session::builder(environment()?).map_err(|e| e.to_string())"; assert s.count(a) == 1
+          open(p, "w").write(s.replace(a, "Session::builder(environment()?)\n        .map_err(|e| e.to_string())?\n        .with_config_entry(\"session.intra_op.spin_duration_us\", \"20\")\n        .map_err(|e| e.to_string())"))
+          PY
+          O="patch.crates-io.docling-onnx.path=\"$onnx\""; T="patch.crates-io.docling-pdf.path=\"$pdf\""
+          one() { build "${@:2}" -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/$1; strip kit/$1; }
+          one worker_own_spin --config "$O"; one worker_tables_spin --config "$O" --config "$T"
+          git checkout -q 186b8a1 -- crates; git diff --cached --stat | tail -1; rm -f crates/contextual-worker/src/warm.rs; one worker_spin --config "$O"
           cp probes/parse_speed/*.py kit/
       - name: Documents
         run: |
@@ -50,7 +62,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        job: [one, bulk2]
+        job: [spin_one, spin_two]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -73,7 +85,6 @@ jobs:
           run() { w=$1; shift; D kit/$w kit/corpus out.jsonl "$@"; python3 kit/show.py out.jsonl base > show.txt; grep -A2 "LABEL $1 " show.txt; sed -n "/LABEL $1 /,/LABEL/p" show.txt | grep KIND; }
           H="--env GLIBC_TUNABLES=glibc.malloc.hugetlb=1"; lscpu | grep -E "^(Thread|Core|Socket)"; cat /sys/kernel/mm/transparent_hugepage/enabled
           case $JOB in
-          one) run worker base $X; run worker huge $X $H; run worker_own own_huge $H; run worker_tables lanes2_huge $H $(L 6 2); run worker again $X;;
-          bulk2) W="$X --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1 --env DOCLING_RS_PDF_THREADS=1 --longest-first base $B"
-            run worker base $X; run worker four_before --at-once 4 $W; run worker four_huge --at-once 4 $W $H; run worker three_huge --at-once 3 $W $H; run worker_own four_own_huge $ONE $B $H;;
+          spin_one) run worker base $X; run worker_spin spin $X; run worker_spin spin_huge $X $H; run worker_own_spin own_both $H; run worker_tables_spin lanes2_both $H $(L 6 2);;
+          spin_two) W="--at-once 2 --longest-first base $B"; run worker base $X; run worker two $X $W; run worker_spin two_spin $X $W; run worker_spin two_spin_huge $X $W $H; run worker_own_spin two_own_both $W $H; run worker_own_spin four_own_both $ONE $B $H;;
           esac; python3 kit/show.py out.jsonl base --files | grep ^FILE

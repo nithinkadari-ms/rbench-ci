@@ -26,12 +26,17 @@ on:
         description: "Candidate branch or commit of the source repository (the baselines b21228a and 7075c57 are fixed)"
         required: true
         type: string
+      raw_base:
+        description: "Full commit to compare whole results with, byte for byte (runs only that comparison)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: replay-${{ inputs.ref }}
+  group: replay-${{ inputs.ref }}-${{ inputs.raw_base }}
   cancel-in-progress: true
 
 env:
@@ -69,22 +74,17 @@ jobs:
       fail-fast: false
       max-parallel: 18
       matrix:
-        include:
-          - { part: reads, os: ubuntu-latest }
-          - { part: large, os: ubuntu-latest }
-          - { part: benchmark-sql, os: ubuntu-latest }
-          - { part: analyze, os: ubuntu-latest }
-          - { part: backing, os: ubuntu-latest }
-          - { part: storage, os: ubuntu-latest }
-          - { part: end-to-end, os: ubuntu-latest }
-          - { part: storage, os: windows-latest }
-          - { part: end-to-end, os: windows-latest }
+        include: >-
+          ${{ fromJSON(inputs.raw_base != ''
+          && '[{"part":"reads","os":"ubuntu-latest"},{"part":"large","os":"ubuntu-latest"},{"part":"benchmark-sql","os":"ubuntu-latest"},{"part":"end-to-end","os":"ubuntu-latest"},{"part":"end-to-end","os":"windows-latest"}]'
+          || '[{"part":"reads","os":"ubuntu-latest"},{"part":"large","os":"ubuntu-latest"},{"part":"benchmark-sql","os":"ubuntu-latest"},{"part":"analyze","os":"ubuntu-latest"},{"part":"backing","os":"ubuntu-latest"},{"part":"storage","os":"ubuntu-latest"},{"part":"end-to-end","os":"ubuntu-latest"},{"part":"storage","os":"windows-latest"},{"part":"end-to-end","os":"windows-latest"}]') }}
     defaults:
       run:
         shell: bash
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-p9
       PART: ${{ matrix.part }}
+      RAW_BASE: ${{ inputs.raw_base }}
     steps:
       - name: Git settings
         run: |

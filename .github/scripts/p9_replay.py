@@ -172,6 +172,22 @@ def end_to_end():
     run("end-to-end", PYTHON, REPLAY / "end_to_end.py", "--worker", worker, env=env)
 
 
+def raw(part, base):
+    """Every call's whole result on `base` and on the candidate, compared byte for byte. The
+    tools are the candidate's for both sides."""
+    sides = [(worktree("base", base), OUT / f"{part}-raw-base.json", "base"),
+             (SOURCE, OUT / f"{part}-raw-candidate.json", "candidate")]
+    for repo, output, side in sides:
+        worker, env = bindings(repo)
+        if part == "end-to-end":
+            command = [REPLAY / "end_to_end.py"]
+        else:
+            command = [REPLAY / "read_replay.py", part, OUT / f"{part}-{side}.json"]
+        run(f"{part}-{side}", PYTHON, *command, "--worker", worker, "--raw", output, env=env)
+    run(f"{part}-raw-compare", PYTHON, REPLAY / "read_replay.py", "compare", sides[1][1],
+        "--golden", sides[0][1])
+
+
 def main():
     part = sys.argv[1] if len(sys.argv) == 2 else ""
     parts = ("reads", "large", "benchmark-sql", "analyze", "backing", "storage", "end-to-end")
@@ -181,7 +197,9 @@ def main():
     LOGS.mkdir(parents=True, exist_ok=True)
     try:
         run("fetch-candidate", "cargo", "fetch", "--locked")
-        if part == "end-to-end":
+        if os.environ.get("RAW_BASE"):
+            raw(part, os.environ["RAW_BASE"])
+        elif part == "end-to-end":
             end_to_end()
         else:
             old = worktree("checkpoint-4", CHECKPOINT)

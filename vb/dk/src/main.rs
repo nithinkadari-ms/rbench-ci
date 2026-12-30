@@ -43,6 +43,8 @@ fn graph(r: usize, l: usize) -> Result<config::Config> {
 }
 
 fn train(v: &Vectors, n: usize) -> Result<SphericalQuantizer> {
+    // VB_TRAIN: the centre is taken from the first rows only, as when an index starts small and grows.
+    let n = std::env::var("VB_TRAIN").ok().and_then(|x| x.parse().ok()).unwrap_or(n).min(n);
     let data = rowmajor::Ref::try_from_data(&v.all()[..n * DIMS], n, DIMS).map_err(|_| anyhow!("shape"))?;
     Ok(SphericalQuantizer::train(data, TransformKind::DoubleHadamard { target_dim: TargetDim::Same }, METRIC.try_into()?, PreScale::ReciprocalMeanNorm, &mut rand::rngs::StdRng::seed_from_u64(7), GlobalAllocator)?)
 }
@@ -291,7 +293,7 @@ fn main() -> Result<()> {
             let all: Vec<Twice> = (0..sets).map(twice).collect::<Result<_>>()?;
             reset_peak();
             let second = if look { Some(Look::open(4)?) } else { None };
-            measure(json!({"lib": "diskann codes", "bits": 1, "read_twice": first, "k": k, "second_look": look}), sets, k, Instant::now(), &|q, k| {
+            measure(json!({"lib": "diskann codes", "bits": 1, "read_twice": first, "k": k, "trained_on": std::env::var("VB_TRAIN").unwrap_or_default(), "second_look": look}), sets, k, Instant::now(), &|q, k| {
                 let mut near = Vec::new();
                 for (s, x) in all.iter().enumerate() {
                     near.extend(find_twice(x, q, first, k)?.into_iter().map(|x| (x.0, x.1 + (s * ROWS) as u32)));

@@ -1,0 +1,11 @@
+[package]
+name = "envtool"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+contextual-core = { path = "../crates/contextual-core" }
+contextual-worker = { path = "../crates/contextual-worker" }
+serde_json = "1"
+[profile.release]
+opt-level = 1

@@ -1,0 +1,84 @@
+name: perf-compare
+# Every reply of the parser on public documents against the commit before. Logs show counts and times only.
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf-compare]
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE: "7ad8d9e6bd3fcdba48303954020385e4932f904a"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: ci, persist-credentials: false }
+      - uses: actions/cache@v4
+        with: { path: "~/.cargo/registry\n~/.cargo/git\ntarget", key: "perf-compare-${{ env.SOURCE }}", restore-keys: "perf-compare-" }
+      - name: Build
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -e; rustup toolchain install > /dev/null 2>&1
+          gh run download 52692157548 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old; ls kit; rm -f kit/worker_* kit/parse_speed*
+          build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/new; strip kit/new
+          cp -r ci/perf/envtool envtool; cp Cargo.lock envtool/; build --manifest-path envtool/Cargo.toml --target-dir target; cp target/release/envtool kit/
+          tar czf - kit | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out kit.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: kit, path: kit.enc, retention-days: 3, compression-level: 0 }
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        part: [slow, one, two]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { path: ci, persist-credentials: false }
+      - uses: actions/cache/restore@v4
+        with: { path: .models, key: "models-${{ hashFiles('models/manifest.json') }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: kit, path: . }
+      - run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit.enc | tar xzf -; python3 scripts/fetch_models.py > /dev/null
+          bash ci/perf/linux.sh ${{ matrix.part }}
+  windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 340
+    defaults: { run: { shell: bash } }
+    env: { PYTHONUTF8: "1" }
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/checkout@v4
+        with: { path: ci, persist-credentials: false }
+      - uses: actions/cache/restore@v4
+        with: { path: .models, key: "models-Windows-X64-${{ hashFiles('models/manifest.json') }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: kit, path: . }
+      - run: |
+          set -e; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit.enc | tar xzf -; python scripts/fetch_models.py > /dev/null; pip install -q psutil
+          rustup toolchain install > /dev/null 2>&1
+          build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker.exe kit/new.exe
+          cp -r ci/perf/envtool envtool; cp Cargo.lock envtool/; build --manifest-path envtool/Cargo.toml --target-dir target; cp target/release/envtool.exe kit/
+          git checkout -q 186b8a17284921c95604672ba6e969cc987d6ada -- crates; rm -f crates/contextual-worker/src/{work,warm,beside}.rs crates/contextual-parse/src/patience.rs
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker.exe kit/worker.exe
+          export CONTEXTUAL__PARSER__MODELS_DIR="$(cygpath -m "$PWD")/.models"; kit/envtool.exe > settings.json; nproc
+          C() { w=$1; l=$2; shift 2; python ci/perf/compare.py kit/corpus out.jsonl $l --worker kit/$w.exe --settings settings.json --first base --kinds papers,formulas,scans,mixed,slides,office-docx,office-pptx,office-xlsx "$@"; }
+          C worker base --old; C new new; C new new_slow --at-once 3 --load 4 --set parser.warm_workers=3; C worker base_slow --old --at-once 3 --load 4 --set parser.warm_workers=3

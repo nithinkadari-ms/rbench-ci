@@ -7,11 +7,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-74
+  group: kb-measure-75
   cancel-in-progress: false
 env:
-  SOURCE: "66665bf7acb76e28e881b1b0c0fc7e217566b276"
-  DEPS: "52693802421"
+  SOURCE: "cb67023ab2af01028f9d613de3345a0eebc3a63a"
+  DEPS: "52698408554"
   VECTORS: "52563615974"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -44,7 +44,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [cands.2, cands.3] }
+      matrix: { job: [waitfive.1, waitfive.2] }
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -56,10 +56,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: kit, path: kit }
       - uses: actions/download-artifact@v4
-        if: startsWith(matrix.job, 'speed.') || startsWith(matrix.job, 'speed200') || startsWith(matrix.job, 'five') || matrix.job == 'fewer' || startsWith(matrix.job, 'cands')
+        if: startsWith(matrix.job, 'speed.') || startsWith(matrix.job, 'speed200') || startsWith(matrix.job, 'five') || matrix.job == 'fewer' || startsWith(matrix.job, 'cands') || startsWith(matrix.job, 'waitfive')
         with: { pattern: v*-*, path: parts, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
       - uses: actions/download-artifact@v4
-        if: startsWith(matrix.job, 'acc') || startsWith(matrix.job, 'speed400') || startsWith(matrix.job, 'wait')
+        if: startsWith(matrix.job, 'acc') || startsWith(matrix.job, 'speed400') || startsWith(matrix.job, 'wait.')
         with: { pattern: v0-*, path: parts, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
       - uses: actions/download-artifact@v4
         if: startsWith(matrix.job, 'life')

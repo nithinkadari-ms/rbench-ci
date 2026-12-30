@@ -7,17 +7,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: parse-speed-1798604624
+  group: parse-speed-1798610887
   cancel-in-progress: false
 env:
-  SOURCE: "418c73fe3eac5e80b02ff3102a5523675d5a4696"
-  KIT: "52677501385"
+  SOURCE: "fa57dfc8665d52c7ad73efde4725384d2adbda97"
+  KIT: ""
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
 jobs:
   build:
-    if: "'52677501385' == ''"
+    if: "'' == ''"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -30,7 +30,10 @@ jobs:
         run: |
           set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
           build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
-          true
+          gh run download 52677501385 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old;
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_own; strip kit/worker_own
+          crate="$RUNNER_TEMP/docling-pdf"; cp -r "$(ls -d ~/.cargo/registry/src/*/docling-pdf-2.84.0 | head -1)" "$crate"; patch -d "$crate" -p1 < probes/parse_speed/tables_together.patch > patch.log || { tail -5 patch.log; exit 1; }
+          build --config "patch.crates-io.docling-pdf.path=\"$crate\"" -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_tables; strip kit/worker_tables
           cp probes/parse_speed/*.py kit/
       - name: Documents
         run: |
@@ -50,7 +53,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        job: [together, bulk]
+        job: [lanes, bulk]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -67,11 +70,11 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | sed -n 2p
           export CONTEXTUAL__PARSER__MODELS_DIR="$PWD/.models" CONTEXTUAL__LIMITS__PARSE_TIMEOUT_SECS=3000 CONTEXTUAL__LIMITS__INGEST_STALE_SECS=9000 CONTEXTUAL__RENDER__DOCX_RENDERER="$PWD/kit/renderers/wordcraft-cli" CONTEXTUAL__RENDER__PPTX_RENDERER="$PWD/kit/renderers/deckcraft-cli"
           chmod -R +x kit; D() { python3 kit/drive.py kit/parse_speed "$@"; }
-          cp probes/parse_speed/*.py kit/
-          T="--env DOCLING_RS_TF_TOGETHER"; ONE="--set PARSER__FILE_THREADS=1 --at-once 4 --longest-first base"
+          cp probes/parse_speed/*.py kit/; X="--drop parser.file_threads"
           B="--set TABLES__FILE_BUDGET_MS=600000 --set FORMULAS__FILE_BUDGET_MS=1200000 --set FORMULAS__FORMULA_BUDGET_MS=300000 --set TRUST__HIDDEN_BUDGET_MS=300000 --set TRUST__TEXT_LAYER_PAGE_BUDGET_MS=40000 --set TRUST__TEXT_LAYER_DOCUMENT_BUDGET_MS=600000 --set CHARTS__FILE_BUDGET_MS=200000 --set FORMS__FILE_BUDGET_MS=200000"
+          L() { echo "--env DOCLING_RS_TF_TOGETHER=$1 --env DOCLING_RS_TF_LANES=$2"; }; ONE="--set PARSER__FILE_THREADS=1 --at-once 4 --longest-first base"
           run() { w=$1; shift; D kit/$w kit/corpus out.jsonl "$@"; python3 kit/show.py out.jsonl base > show.txt; grep -A2 "LABEL $1 " show.txt; sed -n "/LABEL $1 /,/LABEL/p" show.txt | grep KIND; }
           case $JOB in
-          together) run worker base; run worker_own own; run worker_tables tables8 $T=8; run worker_tables tables16 $T=16; run worker_tables all_w2 $T=8 --set PARSER__OCR_SESSIONS=4;;
-          bulk) run worker base; run worker_new2 four $ONE $B; run worker_tables four_all $ONE $B $T=8; run worker_tables two_all --set PARSER__FILE_THREADS=2 --at-once 2 --longest-first base $B $T=8;;
+          lanes) run worker base $X; run worker_own own; run worker_tables single $(L 1 1); run worker_tables lanes2 $(L 6 2); run worker_tables lanes4 $(L 8 4) --set PARSER__OCR_SESSIONS=4;;
+          bulk) run worker base $X; run worker four_before $X --set PARSER__INTRA_THREADS=1 --set PARSER__TABLE_INTRA_THREADS=1 --set PARSER__OCR_SESSIONS=1 --set TABLES__INTRA_THREADS=1 --set FORMULAS__MODEL_THREADS=1 --env DOCLING_RS_PDF_THREADS=1 --at-once 4 --longest-first base $B; run worker_own four_own $ONE $B; run worker_tables four_single $ONE $B $(L 1 1);;
           esac; python3 kit/show.py out.jsonl base --files | grep ^FILE

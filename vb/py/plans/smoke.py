@@ -1,3 +1,4 @@
+os.environ["VB_ROWS"] = "60000"
 machine(); fetch([0]); ours("truth", "-", 7080, "truth0.u32", must=True); pg_start(); ours("load", 0, must=True)
 A = {"VB_ASK": "600", "VB_SECS": "4"}
 ours("exact", 1, env=A); ours("first", 3000, 1, env=A); ours("run", 1500, 1, env=A); cold(lambda env: ours("run", 1500, 1, env=env))

@@ -208,6 +208,43 @@ fn main() -> Result<()> {
                 Ok(merge(near, k))
             })?;
         }
+        // variant KIND DEPTH SETS: the same 1-bit scan with the mean taken off first ("mean"), and with the question kept in 8 bits ("mean8")
+        "variant" => {
+            let (kind, depth, sets) = (a[1].as_str(), num(&a, 2, 3000), num(&a, 3, 1));
+            let start = Instant::now();
+            let mut all: Vec<(Vec<f32>, Vec<Code>)> = Vec::new();
+            for k in 0..sets {
+                let v = Vectors::set(k)?;
+                let mut mean = vec![0f64; DIMS];
+                (0..v.len()).step_by(10).for_each(|i| v.row(i).iter().zip(&mut mean).for_each(|(x, m)| *m += f64::from(*x)));
+                let n = v.len().div_ceil(10) as f64;
+                let mean: Vec<f32> = mean.iter().map(|m| (m / n) as f32).collect();
+                let out: Vec<std::sync::Mutex<Vec<Code>>> = (0..v.len().div_ceil(1_000)).map(|_| Default::default()).collect();
+                each(out.len(), 4, |b| {
+                    *out[b].lock().unwrap() = (b * 1_000..((b + 1) * 1_000).min(v.len())).map(|i| code(&v.row(i).iter().zip(&mean).map(|(x, m)| x - m).collect::<Vec<_>>())).collect();
+                    Ok(())
+                })?;
+                all.push((mean, out.into_iter().flat_map(|x| x.into_inner().unwrap()).collect()));
+            }
+            measure(json!({"lib": "ours", "variant": kind, "first_step_alone": depth}), sets, depth, start, &|q, k| {
+                let mut near: Vec<(f32, u32)> = Vec::new();
+                for (s, (mean, codes)) in all.iter().enumerate() {
+                    let q: Vec<f32> = q.iter().zip(mean).map(|(x, m)| x - m).collect();
+                    let first = nearest(codes, &code(&q), if kind == "mean" { k } else { (k * 4).max(6_000) }, 1);
+                    if kind == "mean" {
+                        near.extend(first.into_iter().map(|x| (x.0 as f32, (s * ROWS) as u32 + x.1)));
+                    } else {
+                        // Only the nearest codes are looked at again, with the question in full numbers.
+                        let table: Vec<[f32; 256]> = q.chunks(8).map(|c| std::array::from_fn(|b| c.iter().enumerate().map(|(i, x)| if b >> i & 1 == 1 { *x } else { -*x }).sum())).collect();
+                        near.extend(first.into_iter().map(|x| {
+                            let c = &codes[x.1 as usize];
+                            (-(0..DIMS / 8).map(|j| table[j][(c[j / 8] >> (8 * (j % 8)) & 255) as usize]).sum::<f32>(), (s * ROWS) as u32 + x.1)
+                        }));
+                    }
+                }
+                Ok(merge(near, k))
+            })?;
+        }
         "exact" => {
             let sets = num(&a, 1, 1);
             let start = Instant::now();

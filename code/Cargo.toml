@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 diskann-quantization = { version = "=0.64.0", features = ["linalg"] }
 diskann-utils = "=0.64.0"
+diskann-vector = "=0.64.0"
 rand = "0.9.5"
 [profile.release]
 debug = false

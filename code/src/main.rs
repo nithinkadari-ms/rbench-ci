@@ -3,6 +3,7 @@ use diskann_quantization::alloc::{GlobalAllocator, ScopedAllocator};
 use diskann_quantization::spherical::iface::{Opaque, OpaqueMut, QueryLayout, Quantizer};
 use diskann_quantization::spherical::{PreScale, SphericalQuantizer, SupportedMetric};
 use diskann_utils::views::rowmajor;
+use diskann_vector::PreprocessedDistanceFunction;
 use rand::SeedableRng;
 use std::time::Instant;
 const D: usize = 1536;

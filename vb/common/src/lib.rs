@@ -201,10 +201,10 @@ pub fn speed(name: &Value, asked: &Asked, sets: usize, k: usize, search: &Search
         dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         order.swap(i, (dice >> 33) as usize % (i + 1));
     }
+    let only: usize = std::env::var("VB_CALLERS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
     let warm = if only == 1 { 2 } else { 200.min(order.len() / 20) };
     each(warm, 4, |_| search(&asked.vectors[order[next.fetch_add(1, Ordering::Relaxed)]], k).map(|_| ()))?;
     let secs: f64 = std::env::var("VB_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20.0);
-    let only: usize = std::env::var("VB_CALLERS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
     for (callers, most) in [(1usize, 1200usize), (10, 2600), (25, 2900)].into_iter().filter(|x| x.0 <= only) {
         let most = most.min(order.len() / 4);
         let from = next.load(Ordering::Relaxed);

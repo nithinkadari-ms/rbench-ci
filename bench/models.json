@@ -1,0 +1,112 @@
+{
+ "files": [
+  {
+   "path": "layout_heron.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/layout_heron.onnx",
+   "sha256": "4f6125ab049d2844c85f13f3d9db527c6aeee88e5da2cf15e08379d456ad55d2",
+   "size": 172208540
+  },
+  {
+   "path": "layout_heron_int8.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/layout_heron_int8.onnx",
+   "sha256": "387be1f67bd58ec7fc575c53966492890d91af0810866bb383af45a18cc66161",
+   "size": 68695321
+  },
+  {
+   "path": "tableformer/encoder.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/encoder.onnx",
+   "sha256": "6042884931d4a5b0c651676e53d7b40d6658fbc3d0c197ed5bf37386ff8aa96b",
+   "size": 107827334
+  },
+  {
+   "path": "tableformer/decoder_kv_layers.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/decoder_kv_layers.onnx",
+   "sha256": "59846d2639dff5d18c2d356c77f629465d9dde8c63ab48d39a92d32609e94a99",
+   "size": 248935
+  },
+  {
+   "path": "tableformer/decoder_kv.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/decoder_kv.onnx",
+   "sha256": "c87f0ff1c314179921c0332bbee6bb1207535643a132a4a9dc4905d3a3f573a5",
+   "size": 350250
+  },
+  {
+   "path": "tableformer/decoder_kv.onnx.data",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/decoder_kv.onnx.data",
+   "sha256": "e71523a8b7603f983088b04c9d5cb4203be117e4a0e5950028ae46a9e98103eb",
+   "size": 115580928
+  },
+  {
+   "path": "tableformer/bbox.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/bbox.onnx",
+   "sha256": "a3cd88ae198bd8ae3338fbb89cf2f054474c964ae5001611727db7240eaf1125",
+   "size": 52234
+  },
+  {
+   "path": "tableformer/bbox.onnx.data",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/bbox.onnx.data",
+   "sha256": "e936773730de30a2d10528f69e064fd9fd222259aa65078c421f3186b5b7e36a",
+   "size": 39618560
+  },
+  {
+   "path": "ocr_det.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/ocr_det.onnx",
+   "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+   "size": 9929594
+  },
+  {
+   "path": "ocr_rec_v6.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/ocr_rec_v6.onnx",
+   "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+   "size": 21234383
+  },
+  {
+   "path": "ocr_rec_v6_dict.txt",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/ocr_rec_v6_dict.txt",
+   "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
+   "size": 74947
+  },
+  {
+   "path": "ocr_textline_ori.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/ocr_textline_ori.onnx",
+   "sha256": "54379ae5174d026780215fc748a7f31910dee36818e63d49e17dc598ecc82df7",
+   "size": 1018508
+  },
+  {
+   "path": "picture_classifier.onnx",
+   "url": "https://github.com/docling-project/docling.rs/releases/download/models-v1/picture_classifier.onnx",
+   "sha256": "27ffc48c27ae4e12c99b6f6de0dd730005245e47b70dd0c1339e62cbac3ec4c0",
+   "size": 16940439
+  },
+  {
+   "path": "tatr_structure_v1.1_fp16.onnx",
+   "url": "https://huggingface.co/Xenova/table-transformer-structure-recognition-v1.1-all/resolve/76c3afa174a0f36bafa9438934f57dcdb6e486a5/onnx/model_fp16.onnx",
+   "sha256": "868441e91362f8a5393fa798be1f34600dc3725142e499d1f6dacace652ec37e",
+   "size": 58301456
+  },
+  {
+   "path": "pp_lcnet_doc_ori.onnx",
+   "url": "https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/resolve/7330ab7039123e46af2dc03154b9969aa412c61d/inference.onnx",
+   "sha256": "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92",
+   "size": 6788069
+  },
+  {
+   "path": "pix2text_mfr/encoder_model.onnx",
+   "url": "https://github.com/nithinkadari-ms/ci-lab-eval/releases/download/pix2text-mfr-1.5-int8-v1/pix2text-mfr-1.5-int8-encoder.onnx",
+   "sha256": "1b9d39354f2d479191923d621bed43ac4aff7abdbe997d9badd3b6154651e453",
+   "size": 22945466
+  },
+  {
+   "path": "pix2text_mfr/decoder_model.onnx",
+   "url": "https://github.com/nithinkadari-ms/ci-lab-eval/releases/download/pix2text-mfr-1.5-int8-v1/pix2text-mfr-1.5-int8-decoder.onnx",
+   "sha256": "55c6cd3ec1659d6d35991d3c8ca1df003eafb150957ab3080e5706321dc9e395",
+   "size": 8357445
+  },
+  {
+   "path": "pix2text_mfr/tokenizer.json",
+   "url": "https://github.com/nithinkadari-ms/ci-lab-eval/releases/download/pix2text-mfr-1.5-int8-v1/pix2text-mfr-1.5-tokenizer.json",
+   "sha256": "4ffbeb2143e6a38324bb6111b7a8109530d38a076a8439aa5777535f0a32758a",
+   "size": 113168
+  }
+ ]
+}

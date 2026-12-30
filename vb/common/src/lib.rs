@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub use anyhow::{self, Context, Result, anyhow, ensure};
+pub use ::anyhow::{Context, Result, anyhow, ensure};
 pub use serde_json::{self, Value, json};
 
 pub const DIMS: usize = 1536;

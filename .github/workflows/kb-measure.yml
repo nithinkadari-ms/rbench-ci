@@ -7,12 +7,12 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: kb-measure-70
+  group: kb-measure-71
   cancel-in-progress: false
 env:
   SOURCE: "66665bf7acb76e28e881b1b0c0fc7e217566b276"
   DEPS: "52677411788"
-  VECTORS: "52540971627"
+  VECTORS: "52563615974"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -44,28 +44,38 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { job: [cands.1, wait.1] }
+      matrix: { job: [accfew, fivefew] }
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
+      - if: contains(fromJSON('["cands.2","cands.3"]'), matrix.job)
+        run: grep -m1 'model name' /proc/cpuinfo; grep -q 'EPYC 7763' /proc/cpuinfo
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v4
         with: { name: kit, path: kit }
       - uses: actions/download-artifact@v4
-        if: matrix.job == 'acc'
+        if: startsWith(matrix.job, 'speed.') || startsWith(matrix.job, 'speed200') || startsWith(matrix.job, 'five') || matrix.job == 'fewer' || startsWith(matrix.job, 'cands')
+        with: { pattern: v*-*, path: parts, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        if: startsWith(matrix.job, 'acc') || startsWith(matrix.job, 'speed400') || startsWith(matrix.job, 'wait')
         with: { pattern: v0-*, path: parts, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
       - uses: actions/download-artifact@v4
-        if: matrix.job == 'speed' || startsWith(matrix.job, 'life') || startsWith(matrix.job, 'cands') || startsWith(matrix.job, 'wait')
+        if: startsWith(matrix.job, 'life')
         with: { name: v0-0, path: vectors, run-id: "${{ env.VECTORS }}", github-token: "${{ github.token }}" }
       - name: Measure
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit/kit.enc | tar xzf - -C kit; pip install -q numpy pyarrow
           if [ ${{ matrix.job }} = photos ]; then pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers; fi
-          ulimit -n 1000000 || true; python3 kit/py/run.py ${{ matrix.job }} smoke 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; exit 1; }
+          ulimit -n 1000000 || true; python3 kit/py/run.py ${{ matrix.job }} full 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; exit 1; }
       - if: always()
         run: mkdir -p out; tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out.enc
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "r-${{ matrix.job }}", path: out.enc, retention-days: 14 }
+      - if: matrix.job == 'fivefew'
+        run: tar cf - give | zstd -3 -T0 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out give.enc
+      - uses: actions/upload-artifact@v4
+        if: matrix.job == 'fivefew'
+        with: { name: judged-questions, path: give.enc, retention-days: 10, compression-level: 0 }

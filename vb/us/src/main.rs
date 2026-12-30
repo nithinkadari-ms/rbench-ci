@@ -15,6 +15,8 @@ fn options(cfg: &str, ef: usize) -> IndexOptions {
     IndexOptions { dimensions: DIMS, metric, quantization, connectivity: p[1].parse().unwrap(), expansion_add: p[2].parse().unwrap(), expansion_search: ef, multi: false }
 }
 
+static EMPTY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn bits(v: &[f32]) -> Vec<u8> {
     v.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |b, (i, x)| b | (u8::from(*x > 0.0) << (7 - i)))).collect()
 }
@@ -31,7 +33,11 @@ fn find(index: &Index, b1: bool, exact: bool, q: &[f32], k: usize) -> Result<Vec
         (false, true) => index.exact_search(q, k)?,
         (false, false) => index.search(q, k)?,
     };
-    Ok(m.distances.into_iter().zip(m.keys.into_iter().map(|x| x as u32)).collect())
+    // A search that overlaps a removal can hand back the mark of an emptied place instead of a key: counted and left out.
+    let all = m.keys.len();
+    let out: Vec<(f32, u32)> = m.distances.into_iter().zip(m.keys).filter(|x| x.1 < 3_000_000).map(|x| (x.0, x.1 as u32)).collect();
+    EMPTY.fetch_add(all - out.len(), std::sync::atomic::Ordering::Relaxed);
+    Ok(out)
 }
 
 fn path(cfg: &str, set: usize) -> String {
@@ -116,6 +122,7 @@ fn main() -> Result<()> {
         "life" => {
             let n = num(&a, 3, 1000);
             life(json!({"lib": "usearch", "cfg": cfg, "ef": num(&a, 2, 64)}), &Own { index: open(cfg, 9, num(&a, 2, 64))?, b1 }, &exact_by_file(n), n)?;
+            say(json!({"step": "marks of emptied places among the keys", "lib": "usearch", "count": EMPTY.load(std::sync::atomic::Ordering::Relaxed)}));
         }
         // killed: adds and saves over the same file again and again until it is killed from outside
         "writer" => {

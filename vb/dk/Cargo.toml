@@ -18,3 +18,5 @@ diskann-inmem = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d
 diskann-quantization = { git = "https://github.com/microsoft/DiskANN", rev = "8431daf2d33e8340092f9fe0281d5e3e53781080", features = ["linalg", "rayon"] }
 [profile.release]
 debug = false
+opt-level = 3
+codegen-units = 1

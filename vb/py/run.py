@@ -6,12 +6,14 @@ def note(**v): line = json.dumps(v); print(line, flush=True); open("out/results.
 def machine():
     cpu = next(l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")); flags = next(l for l in open("/proc/cpuinfo") if l.startswith("flags")).split()
     note(machine=cpu, cpus=os.cpu_count(), avx512=[f for f in ("avx512f", "avx512bw", "avx512_vpopcntdq", "avx512_vnni", "avx512_bf16", "avx512_fp16") if f in flags], memory_gb=int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1]) // 10**6, free_disk_gb=shutil.disk_usage(".").free // 10**9)
-def step(cmd, env=None, limit=5400, must=False):
+def step(cmd, env=None, limit=int(os.environ.get("VB_LIMIT", 5400)), must=False):
     t = time.time(); err = open("out/errors.txt", "a"); err.write(f"\n== {cmd}\n"); err.flush()
     try: code = subprocess.run(cmd, shell=isinstance(cmd, str), stderr=err, env={**os.environ, **(env or {})}, timeout=limit).returncode
     except subprocess.TimeoutExpired: code = "too long"
     name = cmd if isinstance(cmd, str) else " ".join(cmd)
     note(ran=name.replace(py, "py")[:110], seconds=round(time.time() - t), exit=code)
+    if code:
+        err.close(); tail = [l for l in open("out/errors.txt", errors="replace").read().rsplit("\n== ", 1)[-1].splitlines()[1:] if "RUST_BACKTRACE" not in l and l.strip()][-3:]; print("error kind:", " / ".join(x[:140] for x in tail), flush=True)
     if code and must: sys.exit(1)
     return code
 def ours(*a, **k): return step(["bin/ours", *map(str, a)], **k)

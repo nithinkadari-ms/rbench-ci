@@ -1,6 +1,6 @@
 machine(); fetch([0]); ours("truth", "-", 7080, "truth0.u32", must=True); pg_start(); ours("load", 0, must=True)
 S = {"VB_DO": "speed"}
-ours("exact", 1, env=S); ours("first", 3000, 1); ours("first", 1500, 1, env=S); ours("run", 1500, 1); ours("run", 3000, 1); cold(lambda env: ours("run", 1500, 1, env=env))
+ours("exact", 1, env=S); ours("first", 3000, 1); ours("variant", "mean", 3000, 1); ours("variant", "mean8", 3000, 1); ours("first", 1500, 1, env=S); ours("run", 1500, 1); ours("run", 3000, 1); cold(lambda env: ours("run", 1500, 1, env=env))
 for c in ("f16-16-128", "f16-32-256", "i8-16-128", "i8-32-256", "b1-16-128"): us("build", c, 0)
 for c, efs in (("f16-16-128", (100, 200, 400, 800)), ("f16-32-256", (100, 200, 400, 800, 1600)), ("i8-16-128", (200, 400)), ("i8-32-256", (200, 400, 800))):
     for ef in efs: us("run", c, 1, ef, 100)

@@ -7,17 +7,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: parse-speed-1798570391
+  group: parse-speed-1798604143
   cancel-in-progress: false
 env:
-  SOURCE: "78adb0798abeceb94ca7308310646937e0268ec1"
-  KIT: "52587870287"
+  SOURCE: "03b91cd8caff70052fab85476ea7768da177d76c"
+  KIT: ""
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
 jobs:
   build:
-    if: "'52587870287' == ''"
+    if: "'' == ''"
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -30,7 +30,10 @@ jobs:
         run: |
           set -e; mkdir -p kit; rustup toolchain install > /dev/null 2>&1
           build() { cargo build --release "$@" > build.log 2>&1 || { grep -E '^error' build.log | head -20; exit 1; }; }
-          true
+          gh run download 52587870287 -R "$GITHUB_REPOSITORY" -n kit -D old; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in old/kit.enc | tar xzf -; rm -rf old; mv kit/parse_speed2 kit/parse_speed; rm -f kit/worker_new kit/worker_nospin kit/worker_prof
+          build --locked -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_own; strip kit/worker_own
+          crate="$RUNNER_TEMP/docling-pdf"; cp -r "$(ls -d ~/.cargo/registry/src/*/docling-pdf-2.84.0 | head -1)" "$crate"; patch -d "$crate" -p1 < probes/parse_speed/tables_together.patch > patch.log || { tail -5 patch.log; exit 1; }
+          build --config "patch.crates-io.docling-pdf.path=\"$crate\"" -p contextual-worker --bin contextual-worker; cp target/release/contextual-worker kit/worker_tables; strip kit/worker_tables
           cp probes/parse_speed/*.py kit/
       - name: Documents
         run: |
@@ -48,9 +51,9 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
-        job: [nospin, files2]
+        job: [together, bulk]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -67,10 +70,10 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo; nproc; free -m | sed -n 2p
           export CONTEXTUAL__PARSER__MODELS_DIR="$PWD/.models" CONTEXTUAL__LIMITS__PARSE_TIMEOUT_SECS=3000 CONTEXTUAL__LIMITS__INGEST_STALE_SECS=9000 CONTEXTUAL__RENDER__DOCX_RENDERER="$PWD/kit/renderers/wordcraft-cli" CONTEXTUAL__RENDER__PPTX_RENDERER="$PWD/kit/renderers/deckcraft-cli"
           chmod -R +x kit; D() { python3 kit/drive.py kit/parse_speed "$@"; }
-          M="--env MALLOC_MMAP_THRESHOLD_=33554432 --env MALLOC_TRIM_THRESHOLD_=2147483647 --env MALLOC_TOP_PAD_=16777216"; G="--env DOCLING_RS_GRAPH_CACHE_DIR=$PWD/graphs"; mkdir -p graphs
+          T="--env DOCLING_RS_TF_TOGETHER"; ONE="--set PARSER__FILE_THREADS=1 --at-once 4 --longest-first base"
+          B="--set TABLES__FILE_BUDGET_MS=600000 --set FORMULAS__FILE_BUDGET_MS=1200000 --set FORMULAS__FORMULA_BUDGET_MS=300000 --set TRUST__HIDDEN_BUDGET_MS=300000 --set TRUST__TEXT_LAYER_PAGE_BUDGET_MS=40000 --set TRUST__TEXT_LAYER_DOCUMENT_BUDGET_MS=600000 --set CHARTS__FILE_BUDGET_MS=200000 --set FORMS__FILE_BUDGET_MS=200000"
           run() { w=$1; shift; D kit/$w kit/corpus out.jsonl "$@"; python3 kit/show.py out.jsonl base > show.txt; grep -A2 "LABEL $1 " show.txt; sed -n "/LABEL $1 /,/LABEL/p" show.txt | grep KIND; }
-          cp kit/parse_speed kit/parse_speed1; cp kit/parse_speed2 kit/parse_speed
           case $JOB in
-          nospin) run worker_new2 base; run worker_nospin nospin; run worker_nospin nospin_w2 --set PARSER__PAGE_WORKERS=2 --set PARSER__INTRA_THREADS=2 --set PARSER__OCR_SESSIONS=4 $G;;
-          files2) run worker_new2 base $G; run worker_new2 four --at-once 4 --set PARSER__FILE_THREADS=1 $G; run worker_nospin two_2t --at-once 2 --set PARSER__FILE_THREADS=2 $G;;
+          together) run worker base; run worker_own own; run worker_tables tables8 $T=8; run worker_tables tables16 $T=16; run worker_tables all_w2 $T=8 --set PARSER__OCR_SESSIONS=4;;
+          bulk) run worker base; run worker_new2 four $ONE $B; run worker_tables four_all $ONE $B $T=8; run worker_tables two_all --set PARSER__FILE_THREADS=2 --at-once 2 --longest-first base $B $T=8;;
           esac; python3 kit/show.py out.jsonl base --files | grep ^FILE

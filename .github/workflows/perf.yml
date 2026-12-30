@@ -1,0 +1,32 @@
+name: perf-ready
+# Places of format changes and compile errors only, no source text.
+on:
+  push:
+    branches: [perf-ready]
+permissions:
+  contents: read
+env:
+  SOURCE: "9f1d9fe926a3a1a8dc230fb0c9d8f9ac4648106b"
+  CARGO_TERM_COLOR: never
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ env.SOURCE }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - run: |
+          rustup toolchain install > /dev/null 2>&1
+          cargo fmt --all -- --check > fmt.log 2>&1 || true
+          python3 - <<'PY'
+          import re
+          out = []; cur = None
+          for l in open("fmt.log", errors="replace"):
+              m = re.match(r"Diff in .*?/(crates/\S+?):(\d+):?$", l.strip())
+              if m: cur = [m[1], int(m[2]), 0, 0, []]; out.append(cur)
+              elif cur is not None and l[:1] in "+-":
+                  cur[2 if l[0] == "-" else 3] += 1
+                  cur[4].append(f"{l[0]}{len(l.rstrip()) - 1}")
+          print(len(out), "places")
+          for p, n, a, b, w in out: print(f"{p}:{n} -{a} +{b} widths {' '.join(w)}")
+          PY

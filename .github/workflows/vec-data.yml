@@ -1,7 +1,7 @@
 name: vec-data
 on:
   push:
-    branches: [vec-data]
+    branches: [vec-data2]
 permissions:
   contents: read
 env:
@@ -13,10 +13,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, sparse-checkout: eval/kbm/py }
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
       - run: |
           [ -n "$ARTIFACT_KEY" ] || { echo "no key"; exit 1; }
-          pip install -q numpy pyarrow
+          pip install -q numpy pyarrow; ln -s src/eval eval
           python3 eval/kbm/py/prep_ms.py ${{ matrix.part }} v 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
           mkdir -p e; set -o pipefail
           for k in 0 1 2 3 4; do mkdir e/$k; tar cf - v/ids$k.u32 v/v$k.f32 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out e/$k/v.enc; rm v/ids$k.u32 v/v$k.f32; head -c 8 e/$k/v.enc | grep -q Salted__; done
@@ -30,3 +32,42 @@ jobs:
         with: { name: "v3-${{ matrix.part }}", path: e/3/v.enc, retention-days: 5, compression-level: 0 }
       - uses: actions/upload-artifact@v4
         with: { name: "v4-${{ matrix.part }}", path: e/4/v.enc, retention-days: 5, compression-level: 0 }
+  cohere:
+    needs: vectors
+    strategy: { fail-fast: false, max-parallel: 5, matrix: { part: [0, 1, 2, 3, 4, 5, 6, 7, 8] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
+      - run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "no key"; exit 1; }
+          pip install -q numpy pyarrow; ln -s src/eval eval
+          python3 prep_co.py ${{ matrix.part }} v 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
+          mkdir -p e; set -o pipefail
+          for k in 0 1 2 3 4; do mkdir e/$k; tar cf - v/ids$k.u32 v/v$k.f32 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out e/$k/v.enc; rm v/ids$k.u32 v/v$k.f32; head -c 8 e/$k/v.enc | grep -q Salted__; done
+      - uses: actions/upload-artifact@v4
+        with: { name: "c0-${{ matrix.part }}", path: e/0/v.enc, retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "c1-${{ matrix.part }}", path: e/1/v.enc, retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "c2-${{ matrix.part }}", path: e/2/v.enc, retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "c3-${{ matrix.part }}", path: e/3/v.enc, retention-days: 5, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: "c4-${{ matrix.part }}", path: e/4/v.enc, retention-days: 5, compression-level: 0 }
+  other:
+    needs: cohere
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
+      - run: |
+          [ -n "$ARTIFACT_KEY" ] || exit 1; pip install -q numpy pyarrow; ln -s src/eval eval; python3 prep_co.py 9 o 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
+          tar cf - o | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out other.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: co-other, path: other.enc, retention-days: 5, compression-level: 0 }

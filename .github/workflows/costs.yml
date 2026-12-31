@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE: "5eb34e3e5bdad19c3d16431cf77d968664af8cf3"
+  SOURCE: "bc81342eecaf1255bbe47d2529c33b479d5be209"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -45,4 +45,4 @@ jobs:
           D() { openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in $1 | tar xzf -; }
           gh run download 52692157548 -R "$GITHUB_REPOSITORY" -n kit -D old; D old/kit.enc; D costs.enc; python3 scripts/fetch_models.py > /dev/null
           M="$PWD/.models"; grep -m1 'model name' /proc/cpuinfo
-          DOCLING_RS_MODELS_DIR=$M DOCLING_OCR_REC_ONNX=$M/ocr_rec_v6.onnx DOCLING_OCR_DICT=$M/$(python3 -c "import re;print(re.search(r'ocr_dict = \"(.*?)\"', open('contextual.example.toml').read())[1])") DOCLING_RS_OCR_SESSIONS=2 DOCLING_RS_NO_ARENA=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 CONTEXTUAL__PARSER__MODELS_DIR=$M out/costs kit/corpus crates/contextual-worker/tests/fixtures/formulas/crops
+          DOCLING_RS_MODELS_DIR=$M DOCLING_OCR_REC_ONNX=$M/ocr_rec_v6.onnx DOCLING_OCR_DICT=$M/$(python3 -c "import re;print(re.search(r'ocr_dict = \"(.*?)\"', open('contextual.example.toml').read())[1])") DOCLING_RS_OCR_SESSIONS=2 DOCLING_RS_NO_ARENA=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 CONTEXTUAL__PARSER__MODELS_DIR=$M out/costs kit/corpus crates/contextual-worker/tests/fixtures

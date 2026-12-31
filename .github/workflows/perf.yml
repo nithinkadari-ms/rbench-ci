@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: "5eb34e3e5bdad19c3d16431cf77d968664af8cf3"
+  SOURCE: "bc81342eecaf1255bbe47d2529c33b479d5be209"
   CARGO_TERM_COLOR: never
 jobs:
   fmt:

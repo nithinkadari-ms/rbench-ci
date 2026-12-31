@@ -9,6 +9,7 @@ contextual-worker = { path = "../crates/contextual-worker" }
 docling-pdf = { version = "=2.84.0", default-features = false, features = ["ml"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 lopdf = "0.45"
+roxmltree = "0.20"
 serde_json = "1"
 [profile.release]
 opt-level = 3

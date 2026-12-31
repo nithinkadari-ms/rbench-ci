@@ -99,7 +99,8 @@ def evidence(sets, ways, dirs=None, env=None, new=False):
 WAYS = ["signs 1500", "average 1500", "codes 500", "codes 700", "codes 1000", "codes 1000 half", "then 4 bits 150", "then 4 bits 150 half", "then 2 bits 300"]
 FAULTS = ["fault none", "fault five removed", "fault copies of 1% of the rows exchanged", "fault copies of another set", "fault names of the results shifted by one"]
 def st(*a, **k): return step(["bin/step", *map(str, a)], **k)
-SEED = int(os.environ.get("GITHUB_RUN_ID", "1"))
+import zlib
+SEED = zlib.crc32((os.environ.get("GITHUB_RUN_ID", "1") + sys.argv[1]).encode())  # another order on every machine
 def hog(leave_gb):
     """Holds memory so that only this much is left for the database, the program and the system's file cache."""
     open("hog.c", "w").write("#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(int c,char**v){size_t n=atoll(v[1]);char*p=mmap(0,n,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(p==MAP_FAILED||mlock(p,n)){puts(\"no\");return 1;}memset(p,1,n);puts(\"held\");fflush(stdout);pause();}\n")

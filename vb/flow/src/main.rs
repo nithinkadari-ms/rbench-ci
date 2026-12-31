@@ -148,6 +148,7 @@ impl Last {
             let mut c = pg()?;
             if ahead > 0 { c.batch_execute(&format!("SET effective_io_concurrency = {ahead}"))?; }
             // The narrow table of vectors stored aside looks so small to Postgres that it would read all of it: one look-up a candidate is wanted.
+            // ".loop": today's statement, kept from reading the whole table when there are many candidates.
             if !matches!(kind, "today" | "sorted") { c.batch_execute("SET enable_hashjoin = off; SET enable_mergejoin = off")?; }
             // ".bitmap": Postgres 17 reads ahead only in this kind of scan, and does not choose it by itself on large tables.
             if kind.ends_with(".bitmap") { c.batch_execute("SET enable_indexscan = off; SET enable_seqscan = off")?; }
@@ -157,7 +158,7 @@ impl Last {
     }
     fn best(&self, q: &[f32], ids: &[u32], k: usize) -> Result<Vec<u32>> {
         let mut ids = ids.to_vec();
-        if self.kind != "today" { ids.sort_unstable(); }
+        if !self.kind.starts_with("today") { ids.sort_unstable(); }
         let table = self.kind.split('.').next().unwrap();
         let v = pgvector::Vector::from(q.to_vec());
         let h = pgvector::HalfVector::from(q.iter().map(|x| f16::from_f32(*x)).collect::<Vec<_>>());

@@ -327,7 +327,7 @@ fn main() -> Result<()> {
             let mut centres: Vec<(String, Vec<f32>)> = vec![("all rows".into(), rq::Codec::mean(dims, (0..n).step_by(10).map(|i| v.row(i)))), ("first 1,000".into(), rq::Codec::mean(dims, (0..1000).map(|i| v.row(i)))), ("first 20,000".into(), rq::Codec::mean(dims, (0..20_000).map(|i| v.row(i))))];
             // One narrow subject: the 1,000 (20,000) rows nearest to one passage.
             for (k, seed) in [(1_000usize, 77_777usize), (20_000, 77_777), (1_000, 400_001)] {
-                let one = v.row(seed).to_vec();
+                let one = v.row(seed % n).to_vec();
                 let near = best((0..n).map(|i| (dot(&one, v.row(i)), i as u32)).collect(), k);
                 centres.push((format!("one subject, {k} rows, no {seed}"), rq::Codec::mean(dims, near.iter().map(|x| v.row(x.1 as usize)))));
             }

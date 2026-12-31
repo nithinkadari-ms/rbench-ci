@@ -1,0 +1,25 @@
+name: perf-mac
+# What a supervisor sees of a job's processor time on a crowded Mac. Times only.
+on:
+  push:
+    branches: [perf-mac]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: macos-latest
+    strategy: { fail-fast: false, matrix: { include: [ { name: before, ref: 9097abe9eed84b0e60757533ff9abe0145915937 }, { name: after, ref: 4e3de0fe511e035f0d1d346875711ea1af09c98f } ] } }
+    timeout-minutes: 90
+    env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "${{ matrix.ref }}", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - run: rustup toolchain install > /dev/null 2>&1; sysctl -n hw.ncpu
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: "perf-native-macos-latest", save-if: "false" }
+      - run: |
+          python3 - <<'PY'
+          p = "crates/contextual-parse/src/patience.rs"; t = open(p).read(); a = "        self.next = Some(after(now, Self::pause(self.limit)));\n"; assert t.count(a) == 1
+          open(p, "w").write(t.replace(a, a + '        eprintln!("LOOK {:p} limit {:?} clock {} worked {:?} first {:?} count {:?}", &self.watch.count, self.limit, now.saturating_duration_since(self.start).as_millis(), look.worked.map(|w| w.as_millis()), self.first.map(|w| w.as_millis()), look.progress);\n'))
+          PY
+          for n in 1 2 3 4; do cargo test --all-features -p contextual-worker --test pool -- --nocapture > t.log 2>&1 && echo "RUN $n ok" || echo "RUN $n failed"; grep -E '^(test result: FAILED|test .*FAILED|error)|only_a_worker.*(ok|panicked)|^(steps|shared):' t.log | cut -c1-200 | head; grep 'LOOK.*limit 6s' t.log | tail -60; done

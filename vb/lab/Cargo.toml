@@ -1,0 +1,13 @@
+[workspace]
+[package]
+name = "lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+vb = { path = "../common" }
+rq = { path = "../rq" }
+half = "2.7"
+[profile.release]
+debug = false
+codegen-units = 1

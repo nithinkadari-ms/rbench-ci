@@ -1,0 +1,17 @@
+[workspace]
+[package]
+name = "flow"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+vb = { path = "../common" }
+rq = { path = "../rq" }
+memmap2 = "0.9"
+postgres = { version = "0.19", features = ["with-uuid-1"] }
+pgvector = { version = "0.4", features = ["postgres", "halfvec"] }
+half = "2.7"
+uuid = "1"
+[profile.release]
+debug = false
+codegen-units = 1

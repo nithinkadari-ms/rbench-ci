@@ -195,15 +195,28 @@ pub fn accuracy(name: &Value, asked: &Asked, sets: usize, k: usize, search: &Sea
 /// Median, 95th percentile and searches a second for 1, 10 and 25 callers without pauses. No question is asked twice in a process.
 pub fn speed(name: &Value, asked: &Asked, sets: usize, k: usize, search: &Search) -> Result<()> {
     let next = AtomicUsize::new(0);
-    let mut dice = 7u64;
+    // VB_RUN: a number of its own for every run in a job. The run then asks new questions, each a blend of two judged ones,
+    // so that no run finds pages warmed by the same questions of another.
+    let run: Option<u64> = std::env::var("VB_RUN").ok().and_then(|v| v.parse().ok());
+    let mut dice = 7u64 + run.unwrap_or(0) * 7919;
     let mut order: Vec<usize> = (0..asked.ids.len()).collect();
     for i in (1..order.len()).rev() {
         dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         order.swap(i, (dice >> 33) as usize % (i + 1));
     }
     let only: usize = std::env::var("VB_CALLERS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+    let step = run.unwrap_or(0) as usize * 2 + 1;
+    let ask = |n: usize| -> Vec<f32> {
+        let i = order[n];
+        if run.is_none() { return asked.vectors[i].clone(); }
+        let j = (i + step) % order.len();
+        let mut q: Vec<f32> = asked.vectors[i].iter().zip(&asked.vectors[j]).map(|(a, b)| 0.75 * a + 0.25 * b).collect();
+        let long = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+        q.iter_mut().for_each(|x| *x /= long);
+        q
+    };
     let warm = if only == 1 { 2 } else { 200.min(order.len() / 20) };
-    each(warm, 4, |_| search(&asked.vectors[order[next.fetch_add(1, Ordering::Relaxed)]], k).map(|_| ()))?;
+    each(warm, 4, |_| search(&ask(next.fetch_add(1, Ordering::Relaxed)), k).map(|_| ()))?;
     let secs: f64 = std::env::var("VB_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20.0);
     for (callers, most) in [(1usize, 1200usize), (10, 2600), (25, 2900)].into_iter().filter(|x| x.0 <= only) {
         let most = most.min(order.len() / 4);
@@ -221,8 +234,9 @@ pub fn speed(name: &Value, asked: &Asked, sets: usize, k: usize, search: &Search
                             if i >= to {
                                 break;
                             }
+                            let q = ask(i);
                             let t = Instant::now();
-                            search(&asked.vectors[order[i]], k)?;
+                            search(&q, k)?;
                             mine.push(t.elapsed().as_secs_f64() * 1000.0);
                         }
                         took.lock().unwrap().extend(mine);
@@ -236,7 +250,7 @@ pub fn speed(name: &Value, asked: &Asked, sets: usize, k: usize, search: &Search
         let mut took = took.into_inner().unwrap();
         let rate = took.len() as f64 / wall;
         next.fetch_min(to, Ordering::Relaxed);
-        say(json!({"step": "speed", "name": name, "sets": sets, "callers": callers, "ms": spread(&mut took), "per_second": (rate * 10.0).round() / 10.0}));
+        say(json!({"step": "speed", "name": name, "sets": sets, "callers": callers, "run": run, "ms": spread(&mut took), "per_second": (rate * 10.0).round() / 10.0}));
     }
     Ok(())
 }

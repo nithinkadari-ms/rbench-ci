@@ -85,27 +85,15 @@ impl Codec {
         [long, long / sum.max(1e-20)]
     }
 
-    /// `b` bits per number as levels 0 to 2^b - 1, the step chosen so that the code points as nearly as possible the same way.
+    /// `b` bits per number as levels 0 to 2^b - 1.
     pub fn more(&self, turned: &[f32], b: u32, out: &mut [u8]) -> [f32; 2] {
         let top = ((1u32 << b) - 1) as f32;
         let long: f32 = turned.iter().map(|x| x * x).sum();
         let spread = (long / self.dims as f32).sqrt().max(1e-20);
         let level = |x: f32, step: f32| ((x / step + top) * 0.5).round_ties_even().clamp(0.0, top);
-        let (mut best, mut keep) = (-1f32, spread);
-        for i in 0..14 {
-            // The outermost level lies between 1 and 4.25 times the usual size of a number.
-            let step = spread * (1.0 + 0.25 * i as f32) / top;
-            let (mut gx, mut gg) = (0f32, 0f32);
-            for x in turned {
-                let g = 2.0 * level(*x, step) - top;
-                gx += g * x;
-                gg += g * g;
-            }
-            let c = gx / gg.sqrt().max(1e-20);
-            if c > best {
-                (best, keep) = (c, step);
-            }
-        }
+        // After the turning the numbers are spread like a bell curve, for which the best even steps are known (Max, 1960).
+        let wide = match b { 1 => 0.798, 2 => 1.494, 3 => 2.051, 4 => 2.514, 5 => 2.916, 6 => 3.279, 7 => 3.613, _ => 3.927 };
+        let keep = spread * wide / top;
         let mut gx = 0f32;
         for (o, x) in out.iter_mut().zip(turned) {
             let l = level(*x, keep);

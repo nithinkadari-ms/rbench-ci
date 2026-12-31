@@ -1,0 +1,41 @@
+name: vec-run
+on:
+  push:
+    branches: [vec-run]
+permissions:
+  contents: read
+  actions: read
+env:
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  GH_TOKEN: ${{ github.token }}
+  VECTORS: "52908005294"
+  QUESTIONS: "52693871856"
+  BINS: "@@BINS@@"
+jobs:
+  measure:
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [@@PLANS@@] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "cb67023ab2af01028f9d613de3345a0eebc3a63a", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Fetch
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || exit 1; mkdir -p bin tmp parts; R="-R $GITHUB_REPOSITORY"
+          for x in $BINS; do p=${x%%:*}; gh run download ${x##*:} $R -n bin-$p -D tmp/$p; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in tmp/$p/bin.enc -out bin/$p; chmod +x bin/$p; done
+          gh run download $QUESTIONS $R -n judged-questions -D tmp/q; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in tmp/q/give.enc | zstd -dc | tar xf -; rm -rf tmp/q
+          read -r P SETS <<< "$(python3 -c "import re; t = open('vb/py/plans/${{ matrix.plan }}.py').read(); m = re.search(r'fetch\((\[.*?\])(, .(\w).)?', t); print(m.group(3) or 'v', *eval(m.group(1)))")"
+          for k in $SETS; do for i in 0 1 2 3 4 5 6 7 8; do gh run download $VECTORS $R -n $P$k-$i -D parts/$P$k-$i & done; wait; done; [ $P = c ] && gh run download $VECTORS $R -n co-other -D parts/other; du -sh parts | cut -f1
+          pip install -q numpy pyarrow faiss-cpu==1.16.1 "psycopg[binary]" pgvector; docker pull -q pgvector/pgvector:0.8.0-pg17
+      - name: Measure
+        run: ulimit -n 1000000 || true; sudo sysctl -q -w vm.max_map_count=2000000 || true; python3 -u vb/py/run.py ${{ matrix.plan }} 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; tail -1 run-err.txt | cut -c1-160; exit 1; }
+      - if: always()
+        run: mkdir -p out; tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out.enc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "r-${{ matrix.plan }}", path: out.enc, retention-days: 30 }

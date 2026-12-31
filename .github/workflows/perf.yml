@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: "f7b9b846fbd95ceb6d1a2dd0addb902567e611b6"
+  SOURCE: "3f91959754a67d13027a0bb448ad22cba0111999"
   CARGO_TERM_COLOR: never
 jobs:
   fmt:
@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-14]
+        os: [macos-latest, windows-latest]
     timeout-minutes: 120
     defaults: { run: { shell: bash } }
     env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" }

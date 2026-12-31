@@ -410,7 +410,7 @@ fn main() -> Result<()> {
                 for (i, r) in &cases { let gone = t[*i][*r].1; f[*i].retain(|x| x.1 != gone); }
                 let name = format!("{what}, planted fault: {what_goes}");
                 let (lost, ten) = { tell(&name, "exact", 100, &f, &facts); LAST.lock().unwrap().unwrap() };
-                say(json!({"step": "fault", "data": what, "fault": what_goes, "ranks": cases.iter().map(|c| c.1 + 1).collect::<Vec<_>>(), "lost": lost, "lost_from_ten": ten, "caught": [lost, ten] == expect}));
+                say(json!({"step": "fault", "data": what, "fault": what_goes, "ranks": cases.iter().map(|c| c.1 + 1).collect::<Vec<_>>(), "lost": lost, "lost_from_ten": ten, "caught": ([lost, ten] == expect)}));
                 if places.end == 100 { write("lists/fault five removed", &f)?; }
             }
             let mut four = vec![vec![0u8; 0]; 0];

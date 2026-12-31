@@ -37,7 +37,7 @@ for h in ("read", "table"):
 for i in range(5): kill_growing("table", True); acc("table", f"database killed, {i + 1}")
 for i in range(5):
     st("older"); G[0] += 1; acc("read", f"file older than the database, {i + 1}") if i == 0 else None
-    p = subprocess.Popen(["bin/step", "check", "0", "repair"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(8 + r.random() * 25); p.kill(); p.wait(); st("check", 0); acc("read", f"killed while made again, {i + 1}")
+    p = subprocess.Popen(["bin/step", "check", "0", "repair"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(1.5 + r.random() * 10); p.kill(); p.wait(); st("check", 0); acc("read", f"killed while made again, {i + 1}")
 st("check", 0, "repair"); acc("read", "made again")
 # A planted fault in the table: the test must show it.
 st("spoil", "four"); acc("table", "spoiled on purpose")

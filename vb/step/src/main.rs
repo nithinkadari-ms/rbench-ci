@@ -446,7 +446,8 @@ fn main() -> Result<()> {
                 // What a new file finds at its place: nothing. The old records are wiped, as if its numbers had never been used.
                 if let Some(s) = &shelf { let _ = s.file.write_all_at(&vec![0u8; REC * PER_FILE], (f * PER_FILE * REC) as u64); }
                 println!("saving");
-                add_file(&mut c, &codec, h == Home::Table, shelf.as_ref(), f * PER_FILE, &v)?;
+                // Both homes stand in the database of this test, so the table is always kept up.
+                add_file(&mut c, &codec, true, shelf.as_ref(), f * PER_FILE, &v)?;
             }
         }
         // settle HOME: after a kill; files the stop left out are put back, so that the same questions have the same answers
@@ -456,8 +457,8 @@ fn main() -> Result<()> {
             let (_, codec) = centre(&mut c, 0)?;
             let half: i64 = c.query_one("SELECT count(*) FROM (SELECT f.id FROM files f LEFT JOIN full_in x ON x.file_id = f.id WHERE f.set_no = 0 AND f.status = 'ready' GROUP BY f.id HAVING count(x.rid) <> 60) t", &[])?.get(0);
             let gone: Vec<i32> = c.query("SELECT number FROM files WHERE set_no = 0 AND status = 'deleted' ORDER BY number", &[])?.iter().map(|r| r.get(0)).collect();
-            let differ: i64 = if a[1] == "table" { c.query_one("SELECT count(*) FROM (SELECT rid FROM full_in WHERE rid < 600000) x FULL JOIN (SELECT rid FROM four WHERE rid < 600000) y USING (rid) WHERE x.rid IS NULL OR y.rid IS NULL", &[])?.get(0) } else { 0 };
-            for f in &gone { add_file(&mut c, &codec, a[1] == "table", None, *f as usize * PER_FILE, &v)?; }
+            let differ: i64 = { c.query_one("SELECT count(*) FROM (SELECT rid FROM full_in WHERE rid < 600000) x FULL JOIN (SELECT rid FROM four WHERE rid < 600000) y USING (rid) WHERE x.rid IS NULL OR y.rid IS NULL", &[])?.get(0) };
+            for f in &gone { add_file(&mut c, &codec, true, None, *f as usize * PER_FILE, &v)?; }
             say(json!({"step": "after a kill", "home": a[1], "files_half_there": half, "files_put_back": gone.len(), "rows_in_one_table_only": differ}));
         }
         // older: the database has a newer average than the file

@@ -1,4 +1,4 @@
-name: vec-run
+name: vec
 on:
   push:
     branches: [vec-fair]
@@ -7,36 +7,54 @@ permissions:
   actions: read
 env:
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
-  GH_TOKEN: ${{ github.token }}
-  VECTORS: "53013016294"
+  VECTORS: "52730881687"
   QUESTIONS: "52693871856"
-  BINS: "ours:53013086239 lab:53013086239 step:53013086239 kbm:53013086239"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
 jobs:
-  measure:
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [step_smoke] } }
+  build:
+    if: "!contains(github.event.head_commit.message, 'only evidence')"
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { prog: [step] } }
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 90
     steps:
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: "cb67023ab2af01028f9d613de3345a0eebc3a63a", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - name: Fetch
+        if: matrix.prog == 'ours'
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/src }
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+      - uses: actions/cache@v4
+        if: matrix.prog != 'ours'
+        with: { path: "vb/${{ matrix.prog }}/target\n~/.cargo/registry\n~/.cargo/git", key: "vec-${{ matrix.prog }}-${{ hashFiles(format('vb/{0}/**', matrix.prog), 'vb/common/**') }}", restore-keys: "vec-${{ matrix.prog }}-" }
+      - name: Build
         run: |
-          [ -n "$ARTIFACT_KEY" ] || exit 1; mkdir -p bin tmp parts; R="-R $GITHUB_REPOSITORY"
-          for x in $BINS; do p=${x%%:*}; gh run download ${x##*:} $R -n bin-$p -D tmp/$p; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in tmp/$p/bin.enc -out bin/$p; chmod +x bin/$p; done
-          gh run download $QUESTIONS $R -n judged-questions -D tmp/q; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in tmp/q/give.enc | zstd -dc | tar xf -; rm -rf tmp/q
-          read -r P SETS <<< "$(python3 -c "import re; t = open('vb/py/plans/${{ matrix.plan }}.py').read(); m = re.search(r'fetch\((\[.*?\])(, .(\w).)?', t); print(m.group(3) or 'v', *eval(m.group(1)))")"
-          for k in $SETS; do for i in 0 1 2 3 4 5 6 7 8; do gh run download $VECTORS $R -n $P$k-$i -D parts/$P$k-$i & done; wait; done; [ $P = c ] && gh run download $VECTORS $R -n co-other -D parts/other; du -sh parts | cut -f1
-          pip install -q numpy pyarrow faiss-cpu==1.16.1 "psycopg[binary]" pgvector; docker pull -q pgvector/pgvector:0.8.0-pg17
-          case ${{ matrix.plan }} in photos*) for i in 0 1 2 3 4; do gh run download $VECTORS $R -n p-$i -D parts/p$i; done;; esac
-      - name: Measure
-        run: ulimit -n 1000000 || true; sudo sysctl -q -w vm.max_map_count=2000000 || true; python3 -u vb/py/run.py ${{ matrix.plan }} 2> run-err.txt || { mkdir -p out; cp run-err.txt out/; tail -1 run-err.txt | cut -c1-160; exit 1; }
-      - if: always()
-        run: mkdir -p out; tar czf - out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out.enc
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1
+          [ ${{ matrix.prog }} = lance ] && { sudo apt-get install -y protobuf-compiler > /dev/null 2>&1; }
+          cd vb/${{ matrix.prog }}; [ ${{ matrix.prog }} = lab ] && { (cd ../rq; cargo test --release 2>&1 | grep -A2 "test result\|panicked" ; rm -rf target Cargo.lock); }; t=$(date +%s)
+          timeout 80m cargo build --release > build.log 2>&1 || { grep -c Compiling build.log; tail -2 build.log | cut -c1-200; grep -E '^error' -A14 build.log | head -170; exit 1; }
+          strip -o small target/release/${{ matrix.prog }}; echo "{\"built\": \"${{ matrix.prog }}\", \"seconds\": $(( $(date +%s) - t )), \"stripped_kb\": $(( $(stat -c %s small) / 1024 ))}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in small -out bin.enc
       - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: "r-${{ matrix.plan }}", path: out.enc, retention-days: 30 }
+        with: { name: "bin-${{ matrix.prog }}", path: "vb/${{ matrix.prog }}/bin.enc", retention-days: 5 }
+  kbm:
+    if: contains(github.event.head_commit.message, 'evidence')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, path: pub }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src }
+      - uses: actions/download-artifact@v4
+        with: { name: deps, path: deps, run-id: "52693871856", github-token: "${{ github.token }}" }
+      - run: |
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; cd src/eval/kbm
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in ../../../deps/deps.enc | zstd -dc | tar xf -
+          cat ../../../pub/vb/lists.rs >> src/acc.rs
+          sed -i 's/passage_files(dir, 60, None)?/passage_files(dir, std::env::var("KBM_PER_FILE").ok().and_then(|v| v.parse().ok()).unwrap_or(60), None)?/' src/acc.rs
+          sed -i 's/^        other => anyhow::bail/        Some("lists") => { let d = n(1)?; acc::lists(\&a[2..2 + d].iter().map(PathBuf::from).collect::<Vec<_>>(), \&a[2 + d..]) }\n&/' src/main.rs
+          cargo build --release > build.log 2>&1 || { echo "errors: $(grep -cE '^error' build.log)"; grep -E '^error' build.log | cut -c1-160 | head; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in target/release/kbm -out ../../../bin.enc; echo '{"built": "kbm"}'
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-kbm, path: bin.enc, retention-days: 5 }

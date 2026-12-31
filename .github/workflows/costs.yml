@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE: "bc81342eecaf1255bbe47d2529c33b479d5be209"
+  SOURCE: "12cd1a04e9dfe6c95c380e0d72c1528618d9b205"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}

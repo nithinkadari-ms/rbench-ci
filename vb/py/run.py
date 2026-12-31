@@ -68,6 +68,7 @@ def pg_new(image, data, shared="4GB", more=()):
     subprocess.run(["docker", "run", "-d", "--name", "pg", "--shm-size=6g", "-e", "POSTGRES_PASSWORD=x", "-e", "PGDATA=/data/db", "-p", "5432:5432", "-v", os.path.abspath(data) + ":/data", image, "-c", f"shared_buffers={shared}", "-c", "max_connections=200", "-c", "max_wal_size=8GB", "-c", "effective_cache_size=10GB", *more], check=True, capture_output=True); pg_wait()
 def evidence(sets, ways, dirs=None, env=None):
     """The lists of bin/lab joined to the engine's keyword lists: is the judged passage among the 150, and among the best 10?"""
+    shutil.copytree("lists", "out/lists", dirs_exist_ok=True)
     names = [f"lists/{sets} exact", f"lists/{sets} signs 3000"] + [f"lists/{sets} {w}" for w in ways]; step(["bin/kbm", "lists", str(sets), *(dirs or [f"give/set{k}" for k in range(sets)]), *names], env=env)
 WAYS = ["signs 1500", "average 1000", "average 1500", "average 3000", "codes 300", "codes 500", "codes 500 half", "codes 1000", "then 4 bits 100", "then 4 bits 150", "then 4 bits 150 half", "then 2 bits 150", "then 5 bits 150"]
 RUN = [0]

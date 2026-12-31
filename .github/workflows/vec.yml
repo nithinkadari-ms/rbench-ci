@@ -10,16 +10,18 @@ env:
   GH_TOKEN: ${{ github.token }}
   VECTORS: "52908005294"
   QUESTIONS: "52693871856"
-  BINS: "ours:52909021979 lab:52909021979 kbm:52908049788 flow:52909021979"
+  BINS: "ours:52909021979 lab:52912912531 kbm:52908049788 flow:52912671458"
 jobs:
   measure:
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [flow_smoke] } }
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [photos] } }
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift; df -h / | tail -1
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: "cb67023ab2af01028f9d613de3345a0eebc3a63a", ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Fetch

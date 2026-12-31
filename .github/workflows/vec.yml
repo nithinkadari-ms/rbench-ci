@@ -1,73 +1,60 @@
-name: vec-data
+name: vec
 on:
   push:
     branches: [vec-fair]
 permissions:
   contents: read
+  actions: read
 env:
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  VECTORS: "52730881687"
+  QUESTIONS: "52693871856"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
 jobs:
-  vectors:
-    strategy: { fail-fast: false, max-parallel: 3, matrix: { part: [0, 1, 2, 3, 4, 5, 6, 7, 8] } }
+  build:
+    if: "!contains(github.event.head_commit.message, 'only evidence')"
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { prog: [ours, lab, step] } }
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
-      - run: |
-          [ -n "$ARTIFACT_KEY" ] || { echo "no key"; exit 1; }
-          pip install -q numpy pyarrow; ln -s src/eval eval
-          python3 eval/kbm/py/prep_ms.py ${{ matrix.part }} v 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
-          mkdir -p e; set -o pipefail
-          for k in 0 1 2 3 4; do mkdir e/$k; tar cf - v/ids$k.u32 v/v$k.f32 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out e/$k/v.enc; rm v/ids$k.u32 v/v$k.f32; head -c 8 e/$k/v.enc | grep -q Salted__; done
+        if: matrix.prog == 'ours'
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/src }
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+      - uses: actions/cache@v4
+        if: matrix.prog != 'ours'
+        with: { path: "vb/${{ matrix.prog }}/target\n~/.cargo/registry\n~/.cargo/git", key: "vec-${{ matrix.prog }}-${{ hashFiles(format('vb/{0}/**', matrix.prog), 'vb/common/**') }}", restore-keys: "vec-${{ matrix.prog }}-" }
+      - name: Build
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1
+          [ ${{ matrix.prog }} = lance ] && { sudo apt-get install -y protobuf-compiler > /dev/null 2>&1; }
+          cd vb/${{ matrix.prog }}; [ ${{ matrix.prog }} = lab ] && { (cd ../rq; cargo test --release 2>&1 | grep -A2 "test result\|panicked" ; rm -rf target Cargo.lock); }; t=$(date +%s)
+          timeout 80m cargo build --release > build.log 2>&1 || { grep -c Compiling build.log; tail -2 build.log | cut -c1-200; grep -E '^error' -A14 build.log | head -170; exit 1; }
+          strip -o small target/release/${{ matrix.prog }}; echo "{\"built\": \"${{ matrix.prog }}\", \"seconds\": $(( $(date +%s) - t )), \"stripped_kb\": $(( $(stat -c %s small) / 1024 ))}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in small -out bin.enc
       - uses: actions/upload-artifact@v4
-        with: { name: "v0-${{ matrix.part }}", path: e/0/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "v1-${{ matrix.part }}", path: e/1/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "v2-${{ matrix.part }}", path: e/2/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "v3-${{ matrix.part }}", path: e/3/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "v4-${{ matrix.part }}", path: e/4/v.enc, retention-days: 5, compression-level: 0 }
-  cohere:
-    needs: vectors
-    strategy: { fail-fast: false, max-parallel: 3, matrix: { part: [0, 1, 2, 3, 4, 5, 6, 7, 8] } }
+        with: { name: "bin-${{ matrix.prog }}", path: "vb/${{ matrix.prog }}/bin.enc", retention-days: 5 }
+  kbm:
+    if: contains(github.event.head_commit.message, 'evidence')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, path: pub }
       - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src }
+      - uses: actions/download-artifact@v4
+        with: { name: deps, path: deps, run-id: "52693871856", github-token: "${{ github.token }}" }
       - run: |
-          [ -n "$ARTIFACT_KEY" ] || { echo "no key"; exit 1; }
-          pip install -q numpy pyarrow; ln -s src/eval eval
-          python3 vb/py/prep_co.py ${{ matrix.part }} v 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
-          mkdir -p e; set -o pipefail
-          for k in 0 1 2 3 4; do mkdir e/$k; tar cf - v/ids$k.u32 v/v$k.f32 | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out e/$k/v.enc; rm v/ids$k.u32 v/v$k.f32; head -c 8 e/$k/v.enc | grep -q Salted__; done
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; cd src/eval/kbm
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in ../../../deps/deps.enc | zstd -dc | tar xf -
+          cat ../../../pub/vb/lists.rs >> src/acc.rs
+          sed -i 's/passage_files(dir, 60, None)?/passage_files(dir, std::env::var("KBM_PER_FILE").ok().and_then(|v| v.parse().ok()).unwrap_or(60), None)?/' src/acc.rs
+          sed -i 's/^        other => anyhow::bail/        Some("lists") => { let d = n(1)?; acc::lists(\&a[2..2 + d].iter().map(PathBuf::from).collect::<Vec<_>>(), \&a[2 + d..]) }\n&/' src/main.rs
+          cargo build --release > build.log 2>&1 || { echo "errors: $(grep -cE '^error' build.log)"; grep -E '^error' build.log | cut -c1-160 | head; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in target/release/kbm -out ../../../bin.enc; echo '{"built": "kbm"}'
       - uses: actions/upload-artifact@v4
-        with: { name: "c0-${{ matrix.part }}", path: e/0/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "c1-${{ matrix.part }}", path: e/1/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "c2-${{ matrix.part }}", path: e/2/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "c3-${{ matrix.part }}", path: e/3/v.enc, retention-days: 5, compression-level: 0 }
-      - uses: actions/upload-artifact@v4
-        with: { name: "c4-${{ matrix.part }}", path: e/4/v.enc, retention-days: 5, compression-level: 0 }
-  other:
-    needs: cohere
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - uses: actions/checkout@v4
-        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/py }
-      - run: |
-          [ -n "$ARTIFACT_KEY" ] || exit 1; pip install -q numpy pyarrow; ln -s src/eval eval; python3 vb/py/prep_co.py 9 o 2> err.txt || { tail -1 err.txt | cut -c1-120; exit 1; }
-          tar cf - o | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out other.enc
-      - uses: actions/upload-artifact@v4
-        with: { name: co-other, path: other.enc, retention-days: 5, compression-level: 0 }
+        with: { name: bin-kbm, path: bin.enc, retention-days: 5 }

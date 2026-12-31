@@ -5,7 +5,7 @@ commit before (without what the new ones add). Prints counts and times only."""
 import argparse, collections, glob, hashlib, json, os, statistics as st, subprocess, sys, tempfile, threading, time, uuid
 a = argparse.ArgumentParser(); [a.add_argument(x) for x in ("corpus", "out", "label")]
 a.add_argument("--worker", required=True); a.add_argument("--settings", required=True); a.add_argument("--kinds", default=""); a.add_argument("--at-once", type=int, default=1)
-a.add_argument("--load", type=int, default=0); a.add_argument("--set", action="append", default=[]); a.add_argument("--old", action="store_true"); a.add_argument("--first", default=""); a.add_argument("--fresh", action="store_true"); a.add_argument("--skip-larger", type=float, default=1e9)
+a.add_argument("--load", type=int, default=0); a.add_argument("--set", action="append", default=[]); a.add_argument("--old", action="store_true"); a.add_argument("--first", default=""); a.add_argument("--fresh", action="store_true"); a.add_argument("--keep", default=""); a.add_argument("--skip-larger", type=float, default=1e9)
 a = a.parse_args(); got = json.load(open(a.settings)); config, env = got["config"], dict(map(tuple, got["env"])); LINUX = sys.platform.startswith("linux")
 if a.old: config["parser"].pop("file_threads"); config["trust"].pop("beside_conversion", None); env.pop("GLIBC_TUNABLES", None)
 for x in a.set:
@@ -43,6 +43,7 @@ class Worker:
         s.p.stdin.write(len(job).to_bytes(8, "little") + job); s.p.stdin.flush()
         size = int.from_bytes(s.p.stdout.read(8), "little"); reply = s.p.stdout.read(size); took = time.perf_counter() - t; done.set(); w.join()
         row = {"label": a.label, "kind": os.path.basename(os.path.dirname(path)), "file": name, "s": round(took, 2), "cpu": round(worked(s.p.pid) - c, 1), "peak_mb": memory(s.p.pid), "sha": hashlib.sha256(reply).hexdigest(), "gap": round(gap[0], 1), "gap_clock": round(gap[1], 1)}
+        if a.keep: os.makedirs(a.keep, exist_ok=True); open(os.path.join(a.keep, f"{a.label}-{name}.json"), "wb").write(reply)
         doc = json.loads(reply)["output"]; row["status"] = doc["status"]; r = doc["result"]
         if isinstance(r, dict):
             row["warnings"] = [hashlib.sha256(x.encode()).hexdigest()[:8] for x in r["warnings"]]; row["told"] = sum("budget" in x or "time limit" in x for x in r["warnings"]); row["partial"] = r["partial"]

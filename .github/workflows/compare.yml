@@ -40,7 +40,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        part: [final, dense]
+        part: [load, dense]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -56,6 +56,7 @@ jobs:
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in kit.enc | tar xzf -; python3 scripts/fetch_models.py > /dev/null
           bash ci/perf/linux.sh ${{ matrix.part }}
   windows:
+    if: false
     needs: build
     runs-on: windows-latest
     timeout-minutes: 340

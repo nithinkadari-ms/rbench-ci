@@ -39,7 +39,7 @@ for i in range(5):
     st("older"); G[0] += 1; acc("read", f"file older than the database, {i + 1}") if i == 0 else None
     p = subprocess.Popen(["bin/step", "check", "0", "repair"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(8 + r.random() * 25); p.kill(); p.wait(); st("check", 0); acc("read", f"killed while made again, {i + 1}")
 st("check", 0, "repair"); acc("read", "made again")
+# A planted fault in the table: the test must show it.
+st("spoil", "four"); acc("table", "spoiled on purpose")
 # Adding and deleting while four callers search.
 for h, d in (("read", "pga"), ("table", "pgb"), ("none", "pgc")): pg_new(PG, d); shutil.rmtree("ix", ignore_errors=True); st("load", 0, "table file" if h != "none" else "", must=True); st("life", h, 1000, env={"VB_TAG": h}); pg_stop(); subprocess.run(f"sudo rm -rf {d}", shell=True)
-# A planted fault in the table: the test must show it.
-pg_again(); st("spoil", "four"); acc("table", "spoiled on purpose")

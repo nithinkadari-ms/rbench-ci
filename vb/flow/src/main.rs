@@ -149,6 +149,8 @@ impl Last {
             if ahead > 0 { c.batch_execute(&format!("SET effective_io_concurrency = {ahead}"))?; }
             // The narrow table of vectors stored aside looks so small to Postgres that it would read all of it: one look-up a candidate is wanted.
             if !matches!(kind, "today" | "sorted") { c.batch_execute("SET enable_hashjoin = off; SET enable_mergejoin = off")?; }
+            // ".bitmap": Postgres 17 reads ahead only in this kind of scan, and does not choose it by itself on large tables.
+            if kind.ends_with(".bitmap") { c.batch_execute("SET enable_indexscan = off; SET enable_seqscan = off")?; }
             Ok(c)
         }).collect::<Result<_>>()?;
         Ok(Self { hands: Mutex::new(hands), free: Condvar::new(), kind: kind.to_string() })
@@ -178,7 +180,7 @@ impl Last {
         } else {
             let ids: Vec<i64> = ids.iter().map(|i| i64::from(*i)).collect();
             // ".ahead": all rows in one bitmap scan, which reads ahead; otherwise one index look-up a candidate.
-            let sql = if self.kind.ends_with(".ahead") {
+            let sql = if self.kind.ends_with(".ahead") || self.kind.ends_with(".bitmap") {
                 format!("WITH h AS MATERIALIZED (SELECT rid, file_id, v <=> $1 AS d FROM {table} WHERE rid = ANY($2::bigint[])) SELECT h.rid FROM h JOIN files f ON f.id = h.file_id WHERE f.status = 'ready' ORDER BY h.d, h.rid LIMIT $3")
             } else {
                 format!("WITH c AS MATERIALIZED (SELECT unnest($2::bigint[]) AS rid) SELECT h.rid FROM c JOIN {table} h ON h.rid = c.rid JOIN files f ON f.id = h.file_id WHERE f.status = 'ready' ORDER BY h.v <=> $1, h.rid LIMIT $3")
@@ -249,9 +251,12 @@ fn main() -> Result<()> {
         "plan" => {
             let mut c = pg()?;
             let ids: Vec<i64> = (0..500).map(|i| i * 1_171 % rows() as i64).collect();
-            let h = pgvector::HalfVector::from(vec![f16::ONE; DIMS]);
-            let rows = c.query("EXPLAIN SELECT rid, v <=> $1 FROM half_in WHERE rid = ANY($2::bigint[])", &[&h, &ids])?;
-            say(json!({"step": "plan", "steps": rows.iter().map(|r| r.get::<_, String>(0).split("  (").next().unwrap_or("").split(" on ").next().unwrap_or("").trim().to_string()).filter(|s| !s.contains("Cond")).collect::<Vec<_>>()}));
+            let v = pgvector::Vector::from(vec![1.0f32; DIMS]);
+            for off in [false, true] {
+                if off { c.batch_execute("SET enable_indexscan = off; SET enable_seqscan = off")?; }
+                let rows = c.query("EXPLAIN SELECT rid, v <=> $1 FROM full_in WHERE rid = ANY($2::bigint[])", &[&v, &ids])?;
+                say(json!({"step": "plan", "bitmap_asked": off, "steps": rows.iter().map(|r| r.get::<_, String>(0).split("  (").next().unwrap_or("").split(" on ").next().unwrap_or("").trim().to_string()).filter(|s| !s.contains("Cond")).collect::<Vec<_>>()}));
+            }
         }
         _ => return Err(anyhow!("unknown")),
     }

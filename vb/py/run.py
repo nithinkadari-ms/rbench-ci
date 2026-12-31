@@ -63,9 +63,9 @@ def questions(model):
     q.tofile("q.f32")
 def lab(*a, **k): return step(["bin/lab", *map(str, a)], **k)
 def flow(*a, **k): return step(["bin/flow", *map(str, a)], **k)
-def pg_new(image, data, shared="4GB", more=()):
+def pg_new(image, data, shared="4GB", more=(), opts=()):
     subprocess.run(["docker", "rm", "-f", "pg"], capture_output=True)
-    subprocess.run(["docker", "run", "-d", "--name", "pg", "--shm-size=6g", "-e", "POSTGRES_PASSWORD=x", "-e", "PGDATA=/data/db", "-p", "5432:5432", "-v", os.path.abspath(data) + ":/data", image, "-c", f"shared_buffers={shared}", "-c", "max_connections=200", "-c", "max_wal_size=8GB", "-c", "effective_cache_size=10GB", *more], check=True, capture_output=True); pg_wait()
+    subprocess.run(["docker", "run", "-d", "--name", "pg", "--shm-size=6g", "-e", "POSTGRES_PASSWORD=x", "-e", "PGDATA=/data/db", "-p", "5432:5432", "-v", os.path.abspath(data) + ":/data", *opts, image, "-c", f"shared_buffers={shared}", "-c", "max_connections=200", "-c", "max_wal_size=8GB", "-c", "effective_cache_size=10GB", *more], check=True, capture_output=True); pg_wait()
 def evidence(sets, ways, dirs=None, env=None):
     """The lists of bin/lab joined to the engine's keyword lists: is the judged passage among the 150, and among the best 10?"""
     shutil.copytree("lists", "out/lists", dirs_exist_ok=True)

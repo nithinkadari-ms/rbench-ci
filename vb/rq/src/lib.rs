@@ -212,9 +212,11 @@ mod tests {
             let mut die = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 40) as f32 / 8388608.0 - 1.0 };
             let mut make = || { let mut v: Vec<f32> = (0..dims).map(|_| die()).collect(); let n = v.iter().map(|x| x * x).sum::<f32>().sqrt(); v.iter_mut().for_each(|x| *x /= n); v };
             let c = Codec::new(vec![0.01; dims]);
-            let (q, mut off) = (make(), [0f32; 3]);
-            let a = c.ask(&q);
-            for _ in 0..200 {
+            let mut off = [0f32; 3];
+            let (mut q, mut a) = (vec![], c.ask(&vec![0.0; dims]));
+            for n in 0..2000 {
+                // The errors of one question go together, so the average is taken over 50 questions.
+                if n % 40 == 0 { q = make(); a = c.ask(&q); }
                 let v: Vec<f32> = make().iter().zip(&q).map(|(x, y)| 0.8 * x + 0.5 * y).collect();
                 let real: f32 = v.iter().zip(&q).map(|(x, y)| (x - y) * (x - y)).sum();
                 let t = c.turn(&v);
@@ -229,7 +231,7 @@ mod tests {
                     if b == 4 { assert!((near_packed4(&a, &pack4(&m), f, &mut Vec::new()) - e).abs() < 1e-3); }
                 }
             }
-            assert!(off[0].abs() / 200.0 < 0.01 && off[1] / 200.0 < 0.02 && off[2] / 200.0 < 0.002, "{dims} {off:?}");
+            assert!(off[0].abs() / 2000.0 < 0.01 && off[1] / 2000.0 < 0.01 && off[2] / 2000.0 < 0.002, "{dims} {off:?}");
         }
     }
 }

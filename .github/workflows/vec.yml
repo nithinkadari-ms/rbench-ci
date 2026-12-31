@@ -14,7 +14,7 @@ env:
 jobs:
   build:
     if: "!contains(github.event.head_commit.message, 'only evidence')"
-    strategy: { fail-fast: false, max-parallel: 1, matrix: { prog: [lab, flow] } }
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { prog: [ours, lab, flow] } }
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -31,7 +31,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1
           [ ${{ matrix.prog }} = lance ] && { sudo apt-get install -y protobuf-compiler > /dev/null 2>&1; }
-          cd vb/${{ matrix.prog }}; [ ${{ matrix.prog }} = lab ] && { (cd ../rq; cargo test --release 2>&1 | grep "test result\|panicked\|FAILED" ; rm -rf target Cargo.lock); }; t=$(date +%s)
+          cd vb/${{ matrix.prog }}; [ ${{ matrix.prog }} = lab ] && { (cd ../rq; cargo test --release 2>&1 | grep -A2 "test result\|panicked" ; rm -rf target Cargo.lock); }; t=$(date +%s)
           timeout 80m cargo build --release > build.log 2>&1 || { grep -c Compiling build.log; tail -2 build.log | cut -c1-200; grep -E '^error' -A14 build.log | head -170; exit 1; }
           strip -o small target/release/${{ matrix.prog }}; echo "{\"built\": \"${{ matrix.prog }}\", \"seconds\": $(( $(date +%s) - t )), \"stripped_kb\": $(( $(stat -c %s small) / 1024 ))}"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in small -out bin.enc

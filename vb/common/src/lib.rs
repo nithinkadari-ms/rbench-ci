@@ -273,9 +273,10 @@ pub fn cold(name: &Value, asked: &Asked, sets: usize, k: usize, opened_ms: f64, 
 }
 
 /// VB_DO: a list of cold, speed, accuracy.
-pub fn measure(name: Value, sets: usize, k: usize, opened: Instant, search: &Search) -> Result<()> {
+pub fn measure(mut name: Value, sets: usize, k: usize, opened: Instant, search: &Search) -> Result<()> {
     let opened_ms = opened.elapsed().as_secs_f64() * 1000.0;
     let rest = memory();
+    if let Ok(tag) = std::env::var("VB_TAG") { name["tag"] = json!(tag); }
     let what = std::env::var("VB_DO").unwrap_or_else(|_| "speed,accuracy".into());
     let asked = asked(sets)?;
     if what.contains("cold") {

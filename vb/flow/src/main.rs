@@ -147,6 +147,8 @@ impl Last {
         let hands = (0..4).map(|_| -> Result<_> {
             let mut c = pg()?;
             if ahead > 0 { c.batch_execute(&format!("SET effective_io_concurrency = {ahead}"))?; }
+            // The narrow table of vectors stored aside looks so small to Postgres that it would read all of it: one look-up a candidate is wanted.
+            if !matches!(kind, "today" | "sorted") { c.batch_execute("SET enable_hashjoin = off; SET enable_mergejoin = off")?; }
             Ok(c)
         }).collect::<Result<_>>()?;
         Ok(Self { hands: Mutex::new(hands), free: Condvar::new(), kind: kind.to_string() })

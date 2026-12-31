@@ -13,7 +13,7 @@ env:
   BINS: "ours:53013086239 lab:53013086239 step:53016237561 kbm:53013086239"
 jobs:
   measure:
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [crash] } }
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [lab_four] } }
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:

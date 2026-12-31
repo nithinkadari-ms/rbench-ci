@@ -9,7 +9,7 @@ for k, what, dims in (("img", "photos seen", 768), ("text", "photos described", 
     os.makedirs("set0", exist_ok=True); shutil.rmtree("lists", ignore_errors=True)
     if k == "img": v.tofile("set0/v.f32"); shutil.copy("p/tq.f32", "q.f32")
     else: shutil.copy("p/ev.f32", "set0/v.f32"); shutil.copy("p/eq.f32", "q.f32")
-    lab("whole", what, dims, "q.f32", "facts.jsonl", 1, must=True); step([py, f"{here}/check.py", str(dims), "1", "q.f32"])
+    lab("whole", what, dims, "q.f32", "facts.jsonl", 1, must=True); step([py, f"{here}/check.py", str(dims), "1", "q.f32"]); lab("cross", what, dims, "q.f32", "facts.jsonl")
     os.makedirs("photos", exist_ok=True); np.zeros((len(t["ask"]), 1536), np.float32).tofile("photos/q.f32")
     open("photos/passages.jsonl", "w", encoding="utf-8").writelines(json.dumps({"pid": i, "text": x}) + "\n" for i, x in enumerate(t["about"])); open("photos/questions.jsonl", "w", encoding="utf-8").writelines(json.dumps({"id": f"photo-{i}", "text": q, "gold": [i]}) + "\n" for i, q in zip(t["ask"], t["question"]))
     evidence(1, WAYS, ["photos"], {"KBM_PER_FILE": "1"})

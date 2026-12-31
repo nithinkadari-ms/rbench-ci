@@ -385,6 +385,32 @@ fn main() -> Result<()> {
                 }
             }
         }
+        // cross NAME DIMS QUESTIONS FACTS: questions that lie far from the rows (texts asked of pictures). The questions get an average of
+        // their own, taken from the half for choosing; the part of the product that this leaves out is kept exactly, one number a row.
+        "cross" => {
+            let v = Rows::open("set0/v.f32", dims)?;
+            let n = v.len();
+            let (t, today) = (read_scores("lists/1 exact scores", KEEP)?, read_scores("lists/1 today scores", 100)?);
+            let judged = all.judged.clone();
+            let counts = vec![true; judged.len()];
+            let facts = Facts { group: &all.group, truth: &t, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts };
+            let c = rq::Codec::new(rq::Codec::mean(dims, (0..n).step_by(10).map(|i| v.row(i))));
+            let asked = rq::Codec::mean(dims, all.q.iter().zip(&all.group).filter(|x| *x.1 == 0).map(|x| x.0.as_slice()));
+            let far: f32 = asked.iter().zip(&c.centre).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+            say(json!({"step": "averages", "data": what, "between_questions_and_rows": far}));
+            let plain = make(&v, &c, 2, 0, n)?;
+            let ours = rq::Codec::new(asked.clone());
+            let mut own = Bits { words: plain.words, bits: plain.bits.clone(), f: plain.f.clone() };
+            for (i, f) in own.f.iter_mut().enumerate() { f[0] = -2.0 * (dot(v.row(i), &asked) - dot(&c.centre, &asked)); }
+            for (name, b, codec, glance) in [("one average", &plain, &c, 6000), ("one average, all rows estimated", &plain, &c, n), ("an average for the questions", &own, &ours, 6000), ("an average for the questions, glance 12,000", &own, &ours, 12_000), ("an average for the questions, all rows estimated", &own, &ours, n)] {
+                let out: Vec<Mutex<Vec<(f32, u32)>>> = all.q.iter().map(|_| Mutex::default()).collect();
+                each(all.q.len(), 4, |i| { *out[i].lock().unwrap() = twice(b, &codec.ask(&all.q[i]), glance).into_iter().take(3000).map(|x| (dot(&all.q[i], v.row(x.1 as usize)), x.1)).collect(); Ok(()) })?;
+                for k in [1000usize, 3000] {
+                    let f: Found = out.iter().map(|x| best(x.lock().unwrap().iter().take(k).copied().collect(), 100)).collect();
+                    tell(&format!("{what}, {name}"), "codes", k, &f, &facts);
+                }
+            }
+        }
         // faults NAME DIMS QUESTIONS FACTS: mistakes made on purpose; each must show as a loss
         "faults" => {
             let (v, w) = (Rows::open("set0/v.f32", dims)?, Rows::open("set1/v.f32", dims)?);

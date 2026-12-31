@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: "4e3de0fe511e035f0d1d346875711ea1af09c98f"
-  MEASURED: "792e54987241e979f14b87060f49bb070158e304"
+  SOURCE: "8cc7284cce582c17425d4931f0fb27bc5dd5ee62"
+  MEASURED: "4e3de0fe511e035f0d1d346875711ea1af09c98f"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
 jobs:

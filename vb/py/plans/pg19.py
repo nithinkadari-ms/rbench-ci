@@ -2,7 +2,7 @@ machine(); fetch([0, 1, 2, 3, 4]); ours("truth", "-", 7080, "truth0.u32", must=T
 # Three databases, each with data of its own, all without page checksums (Postgres 19 turns them on by itself, 17 does not).
 O = ("-e", "POSTGRES_INITDB_ARGS=--no-data-checksums")
 IM = {"17, pgvector 0.8.0": ("pgvector/pgvector:0.8.0-pg17", "a"), "17, pgvector 1.0.0": ("pgvector/pgvector:1.0.0-pg17", "b"), "19, pgvector 1.0.0": ("pgvector/pgvector:1.0.0-pg19", "c")}
-def use(v): pg_new(*IM[v], "4GB", (), O)
+def use(v): pg_new(*IM[v], "4GB", (), O if v.startswith("19") else ())  # Postgres 17 knows no such switch and has none by itself
 def sql(t): return subprocess.run(["docker", "exec", "pg", "psql", "-U", "postgres", "-h", "localhost", "-Atc", t], capture_output=True, text=True).stdout.strip()
 for k in range(5):
     for v in IM: use(v); ours("load", k, must=True); flow("prepare", k, "codes full_in", must=True); sql("TRUNCATE leaves"); pg_stop()

@@ -13,7 +13,7 @@ env:
   BINS: "ours:52953850896 lab:52977371492 flow:52961181938 kbm:52953850896"
 jobs:
   measure:
-    strategy: { fail-fast: false, max-parallel: 5, matrix: { plan: [photos] } }
+    strategy: { fail-fast: false, max-parallel: 5, matrix: { plan: [pg19] } }
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:

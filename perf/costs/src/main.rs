@@ -58,7 +58,7 @@ fn main() {
             if let Ok(doc) = lopdf::Document::load_mem(&bytes) { let s = Instant::now(); let f = walk::read(&doc, 500); say("page_walked", format!("{kind}{k}"), s.elapsed().as_secs_f64() * 1e3 / f.pages.len().max(1) as f64); }
         }
     }
-    let sig = |k: usize, n: usize| -> String { (0..n).map(|i| char::from(b'a' + ((i * 7 + k * 13 + i * k) % 26) as u8)).collect() };
+    let sig = |k: usize, n: usize| -> String { let mut x = k as u64 + 1; (0..n).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1); char::from(b'a' + ((x >> 40) % 26) as u8) }).collect() };
     for n in [8usize, 64, 512] {
         let equations: Vec<docx::Equation> = (0..2000).map(|k| docx::Equation { latex: sig(k, n), hidden: false }).collect();
         let children: Vec<_> = (0..200).map(|k| serde_json::json!({"$ref": format!("#/texts/{k}")})).collect();

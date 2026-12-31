@@ -29,7 +29,10 @@ fn best(mut x: Vec<(f32, u32)>, k: usize) -> Vec<(f32, u32)> {
     x
 }
 
-/// The exact best 100 of every question among the rows `from..to` of one set.
+/// One more than the 100: whether the 100th is a tie is seen from the 101st.
+const KEEP: usize = 101;
+
+/// The exact best 101 of every question among the rows `from..to` of one set.
 fn exact(v: &Rows, qs: &[Vec<f32>], from: usize, to: usize) -> Result<Vec<Vec<(f32, u32)>>> {
     // Four threads, each with its own part of the rows and its own best lists; 64 rows at a time stay in the processor's cache.
     let parts: Vec<Mutex<Vec<Vec<(f32, u32)>>>> = (0..4).map(|_| Mutex::default()).collect();
@@ -43,16 +46,16 @@ fn exact(v: &Rows, qs: &[Vec<f32>], from: usize, to: usize) -> Result<Vec<Vec<(f
                     if d > *least { top.push((d, i as u32)); }
                 }
                 if top.len() >= 300 {
-                    *top = best(std::mem::take(top), 100);
-                    *least = top[99].0;
+                    *top = best(std::mem::take(top), KEEP);
+                    *least = top[KEEP - 1].0;
                 }
             }
         }
-        *parts[t].lock().unwrap() = mine.into_iter().map(|x| best(x.1, 100)).collect();
+        *parts[t].lock().unwrap() = mine.into_iter().map(|x| best(x.1, KEEP)).collect();
         Ok(())
     })?;
     let mut parts: Vec<_> = parts.into_iter().map(|p| p.into_inner().unwrap()).collect();
-    Ok((0..qs.len()).map(|i| best(parts.iter_mut().flat_map(|p| std::mem::take(&mut p[i])).collect(), 100)).collect())
+    Ok((0..qs.len()).map(|i| best(parts.iter_mut().flat_map(|p| std::mem::take(&mut p[i])).collect(), KEEP)).collect())
 }
 
 struct Bits { words: usize, bits: Vec<u64>, f: Vec<[f32; 2]> }
@@ -88,22 +91,45 @@ fn twice(b: &Bits, a: &rq::Asked, glance: usize) -> Vec<(f32, u32)> {
     x
 }
 
-/// What one way hands over from one set: (its own score, row, exact product, product with 16-bit numbers)
-type Given = Vec<(f32, u32, f32, f32)>;
+/// What one way hands over from one set: (its own score, row, exact product, cosine of the 16-bit numbers as Postgres takes it,
+/// the estimate from the 1-bit copy)
+type Given = Vec<(f32, u32, f32, f32, f32)>;
 
 struct Book { lists: Vec<HashMap<String, Given>> }
 
 impl Book {
     fn put(&mut self, q: usize, way: &str, x: Given) { self.lists[q].entry(way.to_string()).or_default().extend(x); }
+    /// After each set: only what can still be handed over is kept. The middle step reads the 1,000 best estimates of all sets
+    /// together, not 1,000 of each.
+    fn trim(&mut self) {
+        for l in &mut self.lists {
+            for (way, keep) in [("signs", 3000), ("average", 3000), ("codes", MIDDLE), ("codes g3000", 500)] {
+                let Some(x) = l.get_mut(way) else { continue };
+                x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                x.truncate(keep);
+            }
+            let Some(last) = l.get("codes").filter(|x| x.len() == MIDDLE).map(|x| x[MIDDLE - 1].4) else { continue };
+            for (way, x) in l.iter_mut().filter(|x| x.0.starts_with("then")) {
+                let _ = way;
+                x.retain(|p| p.4 <= last);
+            }
+        }
+    }
 }
+
+const MIDDLE: usize = 1000;
 
 fn give(v: &Rows, q: &[f32], set: usize, x: &[(f32, u32)], k: usize, half: bool) -> Given {
     let mut room = vec![f16::ZERO; v.dims];
     let mut back = vec![0f32; v.dims];
+    // Postgres gets the question in 16-bit numbers too, and divides by the lengths of what it holds.
+    room.convert_from_f32_slice(q);
+    let mut q16 = vec![0f32; v.dims];
+    room.convert_to_f32_slice(&mut q16);
     x.iter().take(k).map(|(s, i)| {
         let r = v.row(*i as usize);
-        let h = if half { room.convert_from_f32_slice(r); room.convert_to_f32_slice(&mut back); dot(q, &back) } else { 0.0 };
-        (*s, (set * ROWS) as u32 + i, dot(q, r), h)
+        let h = if half { room.convert_from_f32_slice(r); room.convert_to_f32_slice(&mut back); dot(&q16, &back) / dot(&back, &back).sqrt() } else { 0.0 };
+        (*s, (set * ROWS) as u32 + i, dot(q, r), h, *s)
     }).collect()
 }
 
@@ -128,16 +154,23 @@ fn finish(book: &Book, way: &str, k: usize, half: bool) -> Finished {
 /// Two products closer than this are a tie: neither a loss nor a gain.
 const TIE: f32 = 1e-6;
 
-struct Facts<'a> { truth: &'a Found, today: Option<&'a Found>, judged: &'a [Vec<u32>], ids: &'a [String], counts: &'a [bool] }
+/// group: 0 the half for choosing, 1 the half for reporting, 2 questions never used before
+struct Facts<'a> { group: &'a [usize], truth: &'a Found, today: Option<&'a Found>, judged: &'a [Vec<u32>], ids: &'a [String], counts: &'a [bool] }
 
-/// Counts for the log, each as [half for choosing, half for reporting]; the questions that lost something go to out/lost.jsonl.
-/// A handed-over passage is right when its exact product reaches the 100th best (the 10th best), so that ties do not count.
-fn tell(what: &str, way: &str, k: usize, found: &Found, f: &Facts) -> [f64; 2] {
-    let (mut n, mut share, mut worst, mut ten) = ([0f64; 2], [0f64; 2], [1f64; 2], [0f64; 2]);
-    let (mut home_n, mut home) = (0f64, 0f64);
-    let (mut judged, mut lost, mut lost_today, mut outside, mut lost_ten, mut names) = ([0usize; 2], [0usize; 2], [0usize; 2], [0usize; 2], [0usize; 2], Vec::new());
+/// Is the passage at `rank` (from 0) inside the best `n` beyond doubt? Counted by rank; a tie only when the first one outside is
+/// as near as the width of a tie.
+fn inside(t: &[(f32, u32)], rank: usize, n: usize) -> bool { rank < n && t.get(n).is_none_or(|next| t[rank].0 - next.0 > TIE) }
+
+/// What the last call counted: judged passages lost from the 100 and from the best 10, for the planted faults.
+static LAST: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Counts for the log, one number a group; the questions that lost something go to out/lost.jsonl.
+/// The share: a handed-over passage is right when its exact product reaches the 100th best (the 10th best).
+fn tell(what: &str, way: &str, k: usize, found: &Found, f: &Facts) -> [f64; 3] {
+    let (mut n, mut share, mut worst, mut ten) = ([0f64; 3], [0f64; 3], [1f64; 3], [0f64; 3]);
+    let (mut judged, mut lost, mut lost_today, mut outside, mut judged_ten, mut lost_ten, mut names) = ([0usize; 3], [0usize; 3], [0usize; 3], [0usize; 3], [0usize; 3], [0usize; 3], Vec::new());
     for i in 0..found.len() {
-        let h = i % 2;
+        let h = f.group[i];
         let t = &f.truth[i];
         let (full, least) = (t.len().min(100), t[t.len().min(100) - 1].0);
         let least_ten = t[t.len().min(10) - 1].0;
@@ -147,28 +180,27 @@ fn tell(what: &str, way: &str, k: usize, found: &Found, f: &Facts) -> [f64; 2] {
         worst[h] = worst[h].min(s);
         ten[h] += found[i].iter().take(10).filter(|p| p.0 >= least_ten - TIE).count() as f64 / t.len().min(10) as f64;
         if !f.counts[i] { continue; }
-        home_n += 1.0;
-        home += s;
         let mut gone = false;
         let in_list = |l: &[(f32, u32)], p: u32| l.iter().any(|x| x.1 == p);
         for p in &f.judged[i] {
-            let exact = t.iter().find(|x| x.1 == *p).map(|x| x.0);
-            if let Some(e) = exact {
-                judged[h] += 1;
-                if e > least + TIE && !in_list(&found[i], *p) { lost[h] += 1; gone = true; }
-                if e > least_ten + TIE && !in_list(&found[i][..found[i].len().min(10)], *p) { lost_ten[h] += 1; gone = true; }
-            }
-            if f.today.is_some_and(|x| in_list(&x[i], *p)) && !in_list(&found[i], *p) && exact.is_none_or(|e| e > least + TIE) {
+            let rank = t.iter().position(|x| x.1 == *p);
+            let sure = rank.is_some_and(|r| inside(t, r, 100));
+            if rank.is_some_and(|r| r < 100) { judged[h] += 1; }
+            if sure && !in_list(&found[i], *p) { lost[h] += 1; gone = true; }
+            if rank.is_some_and(|r| r < 10) { judged_ten[h] += 1; }
+            if rank.is_some_and(|r| inside(t, r, 10)) && !in_list(&found[i][..found[i].len().min(10)], *p) { lost_ten[h] += 1; gone = true; }
+            if f.today.is_some_and(|x| in_list(&x[i], *p)) && !in_list(&found[i], *p) && (sure || rank.is_none_or(|r| r >= 100)) {
                 lost_today[h] += 1;
-                outside[h] += usize::from(exact.is_none());
+                outside[h] += usize::from(!sure);
                 gone = true;
             }
         }
         if gone { names.push(f.ids[i].clone()); }
     }
+    *LAST.lock().unwrap() = Some((lost.iter().sum(), lost_ten.iter().sum()));
     let r = |x: f64| (x * 1e5).round() / 1e5;
-    let part = |x: [f64; 2]| [r(x[0] / n[0]), r(x[1] / n[1])];
-    say(json!({"step": "found", "data": what, "way": way, "k": k, "questions": found.len(), "share": part(share), "share_of_all": r((share[0] + share[1]) / (n[0] + n[1])), "share_where_judged": r(home / f64::max(home_n, 1.0)), "worst": worst, "ten": part(ten), "judged": judged, "lost": lost, "lost_that_3000_finds": lost_today, "of_these_outside_the_exact_100": outside, "lost_from_ten": lost_ten}));
+    let part = |x: [f64; 3]| [0usize, 1, 2].map(|h| if n[h] > 0.0 { r(x[h] / n[h]) } else { 0.0 });
+    say(json!({"step": "found", "data": what, "way": way, "k": k, "questions": n, "share": part(share), "worst": worst, "ten": part(ten), "judged": judged, "lost": lost, "lost_that_3000_finds": lost_today, "of_these_outside_the_exact_100": outside, "judged_ten": judged_ten, "lost_from_ten": lost_ten}));
     if !names.is_empty() {
         use std::io::Write;
         if let Ok(mut o) = std::fs::OpenOptions::new().create(true).append(true).open("out/lost.jsonl") { let _ = writeln!(o, "{}", json!({"data": what, "way": way, "k": k, "questions": names})); }
@@ -184,19 +216,20 @@ fn write_scores(path: &str, x: &Found) -> Result<()> {
     Ok(std::fs::write(path, x.iter().flatten().flat_map(|p| [p.0.to_le_bytes(), p.1.to_le_bytes()]).flatten().collect::<Vec<u8>>())?)
 }
 
-fn read_scores(path: &str) -> Result<Found> {
+fn read_scores(path: &str, width: usize) -> Result<Found> {
     let all: Vec<(f32, u32)> = std::fs::read(path)?.chunks_exact(8).map(|b| (f32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..].try_into().unwrap()))).collect();
-    Ok(all.chunks_exact(100).map(<[(f32, u32)]>::to_vec).collect())
+    Ok(all.chunks_exact(width).map(<[(f32, u32)]>::to_vec).collect())
 }
 
-struct Ask { q: Vec<Vec<f32>>, ids: Vec<String>, home: Vec<usize>, judged: Vec<Vec<u32>> }
+struct Ask { group: Vec<usize>, q: Vec<Vec<f32>>, ids: Vec<String>, home: Vec<usize>, judged: Vec<Vec<u32>> }
 
 /// QUESTIONS: a file of vectors in the order of FACTS (lines with id, home, judged [set, row]).
 fn ask(q: &str, facts: &str, dims: usize) -> Result<Ask> {
     let v = Rows::open(q, dims)?;
-    let mut a = Ask { q: (0..v.len()).map(|i| v.row(i).to_vec()).collect(), ids: vec![], home: vec![], judged: vec![] };
+    let mut a = Ask { group: vec![], q: (0..v.len()).map(|i| v.row(i).to_vec()).collect(), ids: vec![], home: vec![], judged: vec![] };
     for line in std::fs::read_to_string(facts)?.lines() {
         let x: Value = serde_json::from_str(line)?;
+        a.group.push(x["group"].as_u64().map_or(a.ids.len() % 2, |g| g as usize));
         a.ids.push(x["id"].as_str().unwrap().to_string());
         a.home.push(x["home"].as_u64().unwrap() as usize);
         a.judged.push(x["judged"].as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap() as usize * ROWS + p[1].as_u64().unwrap() as usize) as u32).collect());
@@ -205,7 +238,7 @@ fn ask(q: &str, facts: &str, dims: usize) -> Result<Ask> {
     Ok(a)
 }
 
-const FINAL: [(&str, usize); 17] = [("signs", 1500), ("signs", 3000), ("average", 1000), ("average", 1500), ("average", 3000), ("codes", 300), ("codes", 500), ("codes", 1000), ("codes g3000", 500), ("then 2 bits", 100), ("then 2 bits", 150), ("then 2 bits", 300), ("then 4 bits", 100), ("then 4 bits", 150), ("then 4 bits", 200), ("then 5 bits", 150), ("then 8 bits", 100)];
+const FINAL: [(&str, usize); 18] = [("signs", 1500), ("signs", 3000), ("average", 1000), ("average", 1500), ("average", 3000), ("codes", 300), ("codes", 500), ("codes", 700), ("codes", 1000), ("codes g3000", 500), ("then 2 bits", 100), ("then 2 bits", 150), ("then 2 bits", 300), ("then 4 bits", 100), ("then 4 bits", 150), ("then 4 bits", 200), ("then 5 bits", 150), ("then 8 bits", 100)];
 
 fn main() -> Result<()> {
     let a = args();
@@ -227,7 +260,7 @@ fn main() -> Result<()> {
                 write_scores(&format!("lists/scores{s}"), &own)?;
                 for (t, e) in truth.iter_mut().zip(own) {
                     t.extend(e.into_iter().map(|x| (x.0, x.1 + (s * ROWS) as u32)));
-                    *t = best(std::mem::take(t), 100);
+                    *t = best(std::mem::take(t), KEEP);
                 }
                 let c = rq::Codec::new(rq::Codec::mean(dims, (0..n).step_by(10).map(|i| v.row(i))));
                 let kinds: Vec<Bits> = (0..3).map(|k| make(&v, &c, k, 0, n)).collect::<Result<_>>()?;
@@ -245,28 +278,33 @@ fn main() -> Result<()> {
                     out.push(("codes".into(), give(&v, q, s, &two, 1000, true)));
                     out.push(("codes g3000".into(), give(&v, q, s, &twice(&kinds[2], &asked, 3000), 500, false)));
                     let mut code = vec![0u8; dims];
-                    let middle: Vec<u32> = two.iter().take(if sets > 1 { 1000 } else { 2000 }).map(|x| x.1).collect();
-                    let turned: Vec<Vec<f32>> = middle.iter().map(|p| c.turn(v.row(*p as usize))).collect();
+                    let middle: Vec<(f32, u32)> = two.iter().take(MIDDLE).copied().collect();
+                    let turned: Vec<Vec<f32>> = middle.iter().map(|p| c.turn(v.row(p.1 as usize))).collect();
                     for b in tiers {
-                        let mut x: Vec<(f32, u32)> = middle.iter().zip(&turned).map(|(p, t)| { let f = c.more(t, b, &mut code); (rq::near_more(&asked, &code, b, f), *p) }).collect();
-                        x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                        out.push((format!("then {b} bits"), give(&v, q, s, &x, 300, b == 4)));
+                        let x: Vec<(f32, u32)> = middle.iter().zip(&turned).map(|(p, t)| { let f = c.more(t, b, &mut code); (rq::near_more(&asked, &code, b, f), p.1) }).collect();
+                        let mut g = give(&v, q, s, &x, MIDDLE, b == 4);
+                        g.iter_mut().zip(&middle).for_each(|(g, p)| g.4 = p.0);
+                        // More than 450 of one set cannot be among the 300 handed over, unless other sets take their places in the middle step.
+                        g.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        g.truncate(if sets == 1 { 300 } else { 600 });
+                        out.push((format!("then {b} bits"), g));
                     }
                     new.lock().unwrap().push((i, out));
                     Ok(())
                 })?;
                 for (i, out) in new.into_inner().unwrap() { for (w, g) in out { book.put(i, &w, g); } }
+                book.trim();
                 say(json!({"step": "set done", "data": what, "set": s, "rows": n, "exact_and_codes_s": ready.round(), "seconds": start.elapsed().as_secs_f64().round(), "memory": memory()}));
                 if s != 0 && s + 1 != sets { continue; }
                 let so_far = s + 1;
                 let name = format!("{what}, {so_far} set(s)");
-                let counts: Vec<bool> = all.home.iter().map(|h| *h < so_far).collect();
-                let judged: Vec<Vec<u32>> = all.judged.iter().map(|j| j.iter().copied().filter(|p| (*p as usize) < so_far * ROWS).collect()).collect();
+                                let judged: Vec<Vec<u32>> = all.judged.iter().map(|j| j.iter().copied().filter(|p| (*p as usize) < so_far * ROWS).collect()).collect();
+                let counts: Vec<bool> = judged.iter().map(|j| !j.is_empty()).collect();
                 write(&format!("lists/{so_far} exact"), &truth)?;
                 write_scores(&format!("lists/{so_far} exact scores"), &truth)?;
                 let today = finish(&book, "signs", 3000, false).hundred;
                 write_scores(&format!("lists/{so_far} today scores"), &today)?;
-                let facts = Facts { truth: &truth, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts };
+                let facts = Facts { group: &all.group, truth: &truth, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts };
                 tell(&name, "exact against itself", 100, &truth, &facts);
                 for (way, k) in FINAL {
                     let half = way == "codes" || way == "then 4 bits";
@@ -296,7 +334,7 @@ fn main() -> Result<()> {
                         let q = &all.q[i];
                         let sign = |x: &[f32]| { let mut w = vec![0u64; kinds[0].words]; c.one(x, &mut w); w };
                         let last = |x: Vec<u32>| best(x.into_iter().map(|p| (dot(q, v.row(from + p as usize)), (from + p as usize) as u32)).collect(), 100);
-                        let mut out = vec![("exact".to_string(), 0, last((0..size as u32).collect()))];
+                        let mut out = vec![("exact".to_string(), 0, best((from..to).map(|p| (dot(q, v.row(p)), p as u32)).collect(), KEEP))];
                         for k in [1500, 3000] { out.push(("signs".into(), k, last(rq::nearest(&kinds[0].bits, kinds[0].words, &sign(q), k).into_iter().map(|x| x.1).collect()))); }
                         let m = sign(&q.iter().zip(&c.centre).map(|(x, m)| x - m).collect::<Vec<_>>());
                         out.push(("average".into(), 1500, last(rq::nearest(&kinds[1].bits, kinds[1].words, &m, 1500).into_iter().map(|x| x.1).collect())));
@@ -313,7 +351,7 @@ fn main() -> Result<()> {
                 let ids: Vec<String> = own.iter().map(|i| all.ids[*i].clone()).collect();
                 for w in 1..done[&own[0]].len() {
                     let (way, k, _) = &done[&own[0]][w];
-                    tell(&format!("{what}, datasets of {size}"), way, *k, &pick(w), &Facts { truth: &t, today: Some(&today), judged: &judged, ids: &ids, counts: &vec![true; own.len()] });
+                    tell(&format!("{what}, datasets of {size}"), way, *k, &pick(w), &Facts { group: &own.iter().map(|i| all.group[*i]).collect::<Vec<_>>(), truth: &t, today: Some(&today), judged: &judged, ids: &ids, counts: &vec![true; own.len()] });
                 }
             }
         }
@@ -321,9 +359,9 @@ fn main() -> Result<()> {
         "drift" => {
             let v = Rows::open("set0/v.f32", dims)?;
             let n = v.len();
-            let (t, today) = (read_scores("lists/1 exact scores")?, read_scores("lists/1 today scores")?);
-            let counts: Vec<bool> = all.home.iter().map(|h| *h == 0).collect();
-            let judged: Vec<Vec<u32>> = all.judged.iter().map(|j| j.iter().copied().filter(|p| (*p as usize) < ROWS).collect()).collect();
+            let (t, today) = (read_scores("lists/1 exact scores", KEEP)?, read_scores("lists/1 today scores", 100)?);
+                        let judged: Vec<Vec<u32>> = all.judged.iter().map(|j| j.iter().copied().filter(|p| (*p as usize) < ROWS).collect()).collect();
+                let counts: Vec<bool> = judged.iter().map(|j| !j.is_empty()).collect();
             let mut centres: Vec<(String, Vec<f32>)> = vec![("all rows".into(), rq::Codec::mean(dims, (0..n).step_by(10).map(|i| v.row(i)))), ("first 1,000".into(), rq::Codec::mean(dims, (0..1000).map(|i| v.row(i)))), ("first 20,000".into(), rq::Codec::mean(dims, (0..20_000).map(|i| v.row(i))))];
             // One narrow subject: the 1,000 (20,000) rows nearest to one passage.
             for (k, seed) in [(1_000usize, 77_777usize), (20_000, 77_777), (1_000, 400_001)] {
@@ -343,7 +381,7 @@ fn main() -> Result<()> {
                 each(all.q.len(), 4, |i| { *out[i].lock().unwrap() = twice(&b, &c.ask(&all.q[i]), 6000).into_iter().take(1000).map(|x| (dot(&all.q[i], v.row(x.1 as usize)), x.1)).collect(); Ok(()) })?;
                 for k in [300usize, 500, 1000] {
                     let f: Found = out.iter().map(|x| best(x.lock().unwrap().iter().take(k).copied().collect(), 100)).collect();
-                    tell(&format!("{what}, average from {name}"), "codes", k, &f, &Facts { truth: &t, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts });
+                    tell(&format!("{what}, average from {name}"), "codes", k, &f, &Facts { group: &all.group, truth: &t, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts });
                 }
             }
         }
@@ -351,37 +389,77 @@ fn main() -> Result<()> {
         "faults" => {
             let (v, w) = (Rows::open("set0/v.f32", dims)?, Rows::open("set1/v.f32", dims)?);
             let n = v.len();
-            let (t, today) = (read_scores("lists/1 exact scores")?, read_scores("lists/1 today scores")?);
-            let counts: Vec<bool> = all.home.iter().map(|h| *h == 0).collect();
-            let judged: Vec<Vec<u32>> = all.judged.iter().map(|j| j.iter().copied().filter(|p| (*p as usize) < ROWS).collect()).collect();
-            let facts = Facts { truth: &t, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts };
+            let (t, today) = (read_scores("lists/1 exact scores", KEEP)?, read_scores("lists/1 today scores", 100)?);
+                        let judged: Vec<Vec<u32>> = all.judged.iter().map(|j| j.iter().copied().filter(|p| (*p as usize) < ROWS).collect()).collect();
+                let counts: Vec<bool> = judged.iter().map(|j| !j.is_empty()).collect();
+            let facts = Facts { group: &all.group, truth: &t, today: Some(&today), judged: &judged, ids: &all.ids, counts: &counts };
             let c = rq::Codec::new(rq::Codec::mean(dims, (0..n).step_by(10).map(|i| v.row(i))));
             let wrong = rq::Codec::new(vec![0.0; dims]);
             let good = make(&v, &c, 2, 0, n)?;
             let other = make(&w, &c, 2, 0, n)?;
             let bits = good.words;
-            let mut base = [0f64; 2];
-            for fault in ["none", "codes of 1% of the rows exchanged", "1% of the codes dropped", "question without the average", "codes of another set", "names of the results shifted by one", "100 results shuffled among questions"] {
-                let mut b = Bits { words: bits, bits: good.bits.clone(), f: good.f.clone() };
-                match fault {
-                    "codes of 1% of the rows exchanged" => for i in (0..n - 50).step_by(100) { for j in 0..bits { b.bits.swap(i * bits + j, (i + 37) * bits + j); } b.f.swap(i, i + 37); },
-                    "1% of the codes dropped" => for i in (0..n).step_by(100) { for j in 0..bits { b.bits[i * bits + j] = !good.bits[i * bits + j]; } b.f[i] = [1e9, 0.0]; },
-                    "codes of another set" => b = Bits { words: bits, bits: other.bits.clone(), f: other.f.clone() },
-                    _ => {}
-                }
-                let out: Vec<Mutex<Vec<(f32, u32)>>> = all.q.iter().map(|_| Mutex::default()).collect();
-                each(all.q.len(), 4, |i| {
-                    let asked = if fault == "question without the average" { wrong.ask(&all.q[i]) } else { c.ask(&all.q[i]) };
-                    let shift = u32::from(fault == "names of the results shifted by one");
-                    *out[i].lock().unwrap() = best(twice(&b, &asked, 6000).into_iter().take(500).map(|x| (x.1 + shift) % n as u32).map(|p| (dot(&all.q[i], v.row(p as usize)), p)).collect(), 100);
+            // First the counters themselves: from the exact answer exactly five judged passages are taken out of the 100, one of them the
+            // last that counts, and five out of the best 10.
+            for (what_goes, places, expect) in [("5 judged passages taken out of the 100", 10..100usize, [5usize, 0]), ("5 judged passages taken out of the best 10", 0..10, [5, 5])] {
+                let mut f: Found = t.iter().map(|x| x[..100].to_vec()).collect();
+                let mut cases: Vec<(usize, usize)> = (0..f.len()).flat_map(|i| judged[i].iter().filter_map(|p| Some((i, t[i].iter().position(|x| x.1 == *p)?))).collect::<Vec<_>>()).filter(|(i, r)| places.contains(r) && inside(&t[*i], *r, if places.end == 10 { 10 } else { 100 })).collect();
+                cases.sort_by_key(|c| std::cmp::Reverse(c.1));
+                let mut seen = HashSet::new();
+                cases.retain(|c| seen.insert(c.0));
+                cases.truncate(5);
+                for (i, r) in &cases { let gone = t[*i][*r].1; f[*i].retain(|x| x.1 != gone); }
+                let name = format!("{what}, planted fault: {what_goes}");
+                let (lost, ten) = { tell(&name, "exact", 100, &f, &facts); LAST.lock().unwrap().unwrap() };
+                say(json!({"step": "fault", "data": what, "fault": what_goes, "ranks": cases.iter().map(|c| c.1 + 1).collect::<Vec<_>>(), "lost": lost, "lost_from_ten": ten, "caught": [lost, ten] == expect}));
+                if places.end == 100 { write("lists/fault five removed", &f)?; }
+            }
+            let mut four = vec![vec![0u8; 0]; 0];
+            let mut four_f = Vec::new();
+            {
+                let rows: Vec<Mutex<(Vec<u8>, [f32; 2])>> = (0..n).map(|_| Mutex::new((vec![], [0.0; 2]))).collect();
+                each(n.div_ceil(1000), 4, |b| {
+                    let mut code = vec![0u8; dims];
+                    for i in b * 1000..((b + 1) * 1000).min(n) { let f = c.more(&c.turn(v.row(i)), 4, &mut code); *rows[i].lock().unwrap() = (rq::pack4(&code), f); }
                     Ok(())
                 })?;
-                let mut f: Found = out.into_iter().map(|x| x.into_inner().unwrap()).collect();
-                if fault == "100 results shuffled among questions" { for i in 0..100 { f.swap(i * 14, i * 14 + 7); }
-                    for (i, l) in f.iter_mut().enumerate() { l.iter_mut().for_each(|p| p.0 = dot(&all.q[i], v.row(p.1 as usize))); } }
-                let s = tell(&format!("{what}, planted fault: {fault}"), "codes", 500, &f, &facts);
-                write(&format!("lists/fault {fault}"), &f)?;
-                if fault == "none" { base = s; } else { say(json!({"step": "fault", "data": what, "fault": fault, "share_down_by": [base[0] - s[0], base[1] - s[1]], "caught": base[0] - s[0] > 0.0005 && base[1] - s[1] > 0.0005})); }
+                for r in rows { let (x, f) = r.into_inner().unwrap(); four.push(x); four_f.push(f); }
+            }
+            let plain = make(&v, &c, 0, 0, n)?;
+            for (path, k) in [("codes", 1000usize), ("signs", 3000), ("then 4 bits", 150)] {
+                let mut base = [0f64; 3];
+                for fault in ["none", "copies of 1% of the rows exchanged", "1% of the copies dropped", "question without the average", "copies of another set", "names of the results shifted by one", "100 results shuffled among questions"] {
+                    if path != "codes" && !matches!(fault, "none" | "copies of 1% of the rows exchanged" | "names of the results shifted by one") { continue; }
+                    let from = if path == "signs" { &plain } else { &good };
+                    let mut b = Bits { words: bits, bits: from.bits.clone(), f: from.f.clone() };
+                    let swap = fault == "copies of 1% of the rows exchanged";
+                    match fault {
+                        "copies of 1% of the rows exchanged" if path != "then 4 bits" => for i in (0..n - 50).step_by(100) { for j in 0..bits { b.bits.swap(i * bits + j, (i + 37) * bits + j); } b.f.swap(i, i + 37); },
+                        "1% of the copies dropped" => for i in (0..n).step_by(100) { for j in 0..bits { b.bits[i * bits + j] = !from.bits[i * bits + j]; } b.f[i] = [1e9, 0.0]; },
+                        "copies of another set" => b = Bits { words: bits, bits: other.bits.clone(), f: other.f.clone() },
+                        _ => {}
+                    }
+                    // With 4 bits the fault sits in the 4-bit copies alone: two rows of every hundred carry each other's.
+                    let place = |i: usize| if swap && i % 100 == 0 && i + 37 < n { i + 37 } else if swap && i % 100 == 37 { i - 37 } else { i };
+                    let out: Vec<Mutex<Vec<(f32, u32)>>> = all.q.iter().map(|_| Mutex::default()).collect();
+                    each(all.q.len(), 4, |i| {
+                        let q = &all.q[i];
+                        let asked = if fault == "question without the average" { wrong.ask(q) } else { c.ask(q) };
+                        let shift = u32::from(fault == "names of the results shifted by one");
+                        let handed: Vec<(f32, u32)> = match path {
+                            "signs" => { let mut w = vec![0u64; bits]; c.one(q, &mut w); rq::nearest(&b.bits, bits, &w, k).into_iter().map(|x| (x.0 as f32, x.1)).collect() }
+                            "codes" => twice(&b, &asked, 6000).into_iter().take(k).collect(),
+                            _ => { let mut room = Vec::new(); let mut x: Vec<(f32, u32)> = twice(&b, &asked, 6000).into_iter().take(MIDDLE).map(|x| { let p = place(x.1 as usize); (rq::near_packed4(&asked, &four[p], four_f[p], &mut room), x.1) }).collect(); x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0)); x.truncate(k); x }
+                        };
+                        *out[i].lock().unwrap() = best(handed.into_iter().map(|x| (x.1 + shift) % n as u32).map(|p| (dot(q, v.row(p as usize)), p)).collect(), 100);
+                        Ok(())
+                    })?;
+                    let mut f: Found = out.into_iter().map(|x| x.into_inner().unwrap()).collect();
+                    if fault == "100 results shuffled among questions" { for i in 0..100 { f.swap(i * 14, i * 14 + 7); }
+                        for (i, l) in f.iter_mut().enumerate() { l.iter_mut().for_each(|p| p.0 = dot(&all.q[i], v.row(p.1 as usize))); } }
+                    let s = tell(&format!("{what}, planted fault: {fault}"), path, k, &f, &facts);
+                    if path == "codes" { write(&format!("lists/fault {fault}"), &f)?; }
+                    if fault == "none" { base = s; } else { say(json!({"step": "fault", "data": what, "path": path, "fault": fault, "share_down_by": [base[0] - s[0], base[1] - s[1]], "caught": base[0] - s[0] > 0.0005 && base[1] - s[1] > 0.0005})); }
+                }
             }
         }
         _ => return Err(anyhow!("unknown")),

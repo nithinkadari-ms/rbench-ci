@@ -259,9 +259,12 @@ pub fn speed(name: &Value, asked: &Asked, sets: usize, k: usize, search: &Search
 pub fn cold(name: &Value, asked: &Asked, sets: usize, k: usize, opened_ms: f64, search: &Search) -> Result<()> {
     let mut took = Vec::new();
     let mut first = 0.0;
+    // Other questions in every cold run of a job.
+    let run: usize = std::env::var("VB_RUN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     for i in 0..50 {
+        let q = &asked.vectors[(run * 50 + i) * 13 % asked.vectors.len()];
         let t = Instant::now();
-        search(&asked.vectors[i * 7], k)?;
+        search(q, k)?;
         let x = t.elapsed().as_secs_f64() * 1000.0;
         if i == 0 {
             first = x;

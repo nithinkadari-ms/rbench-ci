@@ -28,6 +28,22 @@ else:
     with open(f"{out}/q.ids", "w") as f, open(f"{out}/q.f32", "wb") as g:
         for ids, v in rows(get("msmarco/queries/dev.parquet")): v, _ = unit(v); f.write("\n".join(ids) + "\n"); v.tofile(g); n += len(ids)
     print(json.dumps({"questions": n}))
+    # Questions never used so far: 7,000 of the training part whose judged passage lies in one of the five sets.
+    sets = plan(); home = {}
+    for k, u5 in enumerate(sets):
+        for u in u5: home[int(u)] = k
+    get("msmarco/qrels/train.parquet"); t = pq.read_table("x.parquet"); names = t.column_names; qc = next(c for c in names if "query" in c); pc = next(c for c in names if "corpus" in c or "doc" in c); gold = {}
+    for a, b in zip(t.column(qc).to_pylist(), t.column(pc).to_pylist()):
+        if int(b) // UNIT in home: gold.setdefault(str(a), []).append(int(b))
+    old = set(open(f"{out}/q.ids").read().split()); pick = sorted(set(gold) - old); pick = {pick[i] for i in np.random.default_rng(20261231).permutation(len(pick))[:7000]}
+    f = get("msmarco/queries/train.parquet"); emb = next(c for c in f.schema_arrow.names if c.startswith("emb")); n = 0
+    with open(f"{out}/train.jsonl", "w", encoding="utf-8") as j, open(f"{out}/train.f32", "wb") as g:
+        for b in f.iter_batches(20000, columns=["_id", "text", emb]):
+            ids = [str(x) for x in b.column("_id").to_pylist()]; keep = [i for i, x in enumerate(ids) if x in pick]
+            if not keep: continue
+            c = b.column(emb); v = c.flatten().to_numpy(zero_copy_only=False).astype(np.float32).reshape(len(b), -1)[keep]; v, _ = unit(v); v.tofile(g); text = b.column("text").to_pylist()
+            for i in keep: j.write(json.dumps({"id": ids[i], "text": text[i], "gold": sorted(gold[ids[i]])}, ensure_ascii=False) + "\n"); n += 1
+    print(json.dumps({"never_used": n, "to_choose_from": len(set(gold) - old)}))
     for s in ("fiqa", "trec-covid"):
         n = 0
         with open(f"{out}/{s}.f32", "wb") as g:

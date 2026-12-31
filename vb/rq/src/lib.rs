@@ -179,6 +179,8 @@ pub fn nearest(codes: &[u64], words: usize, own: &[u64], k: usize) -> Vec<(u32, 
     match words {
         24 => scan!(24),
         16 => scan!(16),
+        12 => scan!(12),
+        8 => scan!(8),
         6 => scan!(6),
         _ => panic!("width"),
     }

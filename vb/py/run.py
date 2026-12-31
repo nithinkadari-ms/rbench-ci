@@ -31,9 +31,9 @@ def pg_start():
     subprocess.run(["docker", "run", "-d", "--name", "pg", "--shm-size=6g", "-e", "POSTGRES_PASSWORD=x", "-p", "5432:5432", "-v", os.path.abspath("pgdata") + ":/var/lib/postgresql/data", "pgvector/pgvector:0.8.0-pg17", "-c", "shared_buffers=4GB", "-c", "max_connections=200", "-c", "max_wal_size=8GB", "-c", "effective_cache_size=10GB"], check=True, capture_output=True); pg_wait()
 def pg_stop(): subprocess.run(["docker", "stop", "-t", "60", "pg"], check=True, capture_output=True)
 def pg_again(): subprocess.run(["docker", "start", "pg"], check=True, capture_output=True); pg_wait()
-def cold(run):
-    """The database and the program start again with nothing in the system's file cache."""
-    pg_stop(); drop(); pg_again(); run(env={"VB_DO": "cold"})
+def cold(run, env=None):
+    """The database stops, the system forgets its file cache, the database and the program start again; 50 questions not asked before."""
+    pg_stop(); drop(); pg_again(); RUN[0] += 1; run({"VB_DO": "cold", "VB_RUN": str(RUN[0]), **(env or {})})
 def join(k, rows=None, pre="v", dims=1536):
     """v.f32 of set k in passage order, from its nine parts."""
     import numpy as np, glob
@@ -52,31 +52,65 @@ def fetch(sets, pre="v", dims=1536):
             subprocess.run(f"openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in {d}/v.enc | tar xf - -C {d}", shell=True, check=True); os.remove(f"{d}/v.enc")
         join(k, int(os.environ["VB_ROWS"]) if "VB_ROWS" in os.environ else None, pre, dims); note(step="joined", set=k, free_disk_gb=shutil.disk_usage(".").free // 10**9)
 def questions(model):
-    """facts.jsonl (id, home, judged) and q.f32 in the order of truth.jsonl, for ada2 or Cohere's model."""
-    import numpy as np
-    facts = [json.loads(l) for l in open("give/truth.jsonl")]
-    with open("facts.jsonl", "w") as f: [f.write(json.dumps({"id": x["id"], "home": x["home"], "judged": x["judged"]}) + "\n") for x in facts]
-    if model == "ada2": q = np.concatenate([np.fromfile(f"give/set{k}/q.f32", np.float32).reshape(-1, 1536) for k in range(5)])
+    """facts.jsonl (id, home, judged, group) and q.f32: the questions used before in the order of truth.jsonl, then questions never used.
+    ada2: the judged questions of TREC 2019 and 2020 (relevance 2 and 3). Cohere: 7,000 questions of the training part."""
+    import numpy as np, gzip, io, urllib.request
+    facts = [json.loads(l) for l in open("give/truth.jsonl")]; facts = [{"id": x["id"], "home": x["home"], "judged": x["judged"], "group": i % 2} for i, x in enumerate(facts)]
+    where = {}
+    for k in range(5):
+        for r, l in enumerate(open(f"give/set{k}/passages.jsonl", encoding="utf-8")): where[json.loads(l)["pid"]] = (k, r)
+    if model == "ada2":
+        q = np.concatenate([np.fromfile(f"give/set{k}/q.f32", np.float32).reshape(-1, 1536) for k in range(5)]); B = "https://raw.githubusercontent.com/castorini/anserini-tools/master/"; new = []
+        for t, r in (("topics/topics.dl19-passage.openai-ada2.jsonl.gz", "qrels/qrels.dl19-passage.txt"), ("topics/topics.dl20.openai-ada2.jsonl.gz", "qrels/qrels.dl20-passage.txt")):
+            gold = {}
+            for l in urllib.request.urlopen(B + r).read().decode().splitlines(): a, _, p, g = l.split(); gold.setdefault(a, []).append(int(p)) if int(g) >= 2 else None
+            for l in gzip.open(io.BytesIO(urllib.request.urlopen(B + t).read()), "rt", encoding="utf-8"):
+                x = json.loads(l); g = [p for p in gold.get(str(x["qid"]), []) if p in where]
+                if g: v = np.array(x["vector"], np.float32); new.append((str(x["qid"]), "", g, v / np.linalg.norm(v)))
     else:
         subprocess.run("openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in parts/other/other.enc | tar xf -", shell=True, check=True)
-        ids = open("o/q.ids").read().split(); v = np.fromfile("o/q.f32", np.float32).reshape(len(ids), -1); at = {x: i for i, x in enumerate(ids)}; note(step="questions of the second model", have=len(ids), missing=sum(x["id"] not in at for x in facts)); q = v[[at[x["id"]] for x in facts]]
-    q.tofile("q.f32")
+        ids = open("o/q.ids").read().split(); v = np.fromfile("o/q.f32", np.float32).reshape(len(ids), -1); at = {x: i for i, x in enumerate(ids)}; q = v[[at[x["id"]] for x in facts]]
+        T = [json.loads(l) for l in open("o/train.jsonl", encoding="utf-8")]; V = np.fromfile("o/train.f32", np.float32).reshape(len(T), -1); new = [(x["id"], x["text"], x["gold"], V[i]) for i, x in enumerate(T)]
+    used = {x["id"] for x in facts}; assert not used & {x[0] for x in new}, "a question was used before"
+    put = []
+    for i, t, g, v in new:
+        n = [sum(where[p][0] == k for p in g) for k in range(5)]; home = n.index(max(n)); put.append((home, i, t, sorted(g, key=lambda p: where[p][0] != home), v))
+    put.sort(key=lambda x: x[0]); facts += [{"id": i, "home": h, "judged": [list(where[p]) for p in g], "group": 2} for h, i, t, g, v in put]
+    np.concatenate([q, np.array([x[4] for x in put], np.float32)]).astype(np.float32).tofile("q.f32"); open("facts.jsonl", "w").writelines(json.dumps(x) + "\n" for x in facts)
+    if model != "ada2":
+        for k in range(5):
+            mine = [x for x in put if x[0] == k]; os.makedirs(f"new{k}", exist_ok=True); os.path.exists(f"new{k}/passages.jsonl") or os.symlink(os.path.abspath(f"give/set{k}/passages.jsonl"), f"new{k}/passages.jsonl")
+            np.zeros((len(mine), 1536), np.float32).tofile(f"new{k}/q.f32"); open(f"new{k}/questions.jsonl", "w", encoding="utf-8").writelines(json.dumps({"id": i, "text": t, "gold": g}, ensure_ascii=False) + "\n" for h, i, t, g, v in mine)
+    note(step="questions", model=model, used_before=len(q), never_used=len(put), judged_of_these=sum(len(x[3]) for x in put), of_them_home_in_the_first_set=sum(x[0] == 0 for x in put))
 def lab(*a, **k): return step(["bin/lab", *map(str, a)], **k)
 def flow(*a, **k): return step(["bin/flow", *map(str, a)], **k)
 def pg_new(image, data, shared="4GB", more=(), opts=()):
     subprocess.run(["docker", "rm", "-f", "pg"], capture_output=True)
     subprocess.run(["docker", "run", "-d", "--name", "pg", "--shm-size=6g", "-e", "POSTGRES_PASSWORD=x", "-e", "PGDATA=/data/db", "-p", "5432:5432", "-v", os.path.abspath(data) + ":/data", *opts, image, "-c", f"shared_buffers={shared}", "-c", "max_connections=200", "-c", "max_wal_size=8GB", "-c", "effective_cache_size=10GB", *more], check=True, capture_output=True); pg_wait()
-def evidence(sets, ways, dirs=None, env=None):
-    """The lists of bin/lab joined to the engine's keyword lists: is the judged passage among the 150, and among the best 10?"""
-    shutil.copytree("lists", "out/lists", dirs_exist_ok=True)
-    names = [f"lists/{sets} exact", f"lists/{sets} signs 3000"] + [f"lists/{sets} {w}" for w in ways]; step(["bin/kbm", "lists", str(sets), *(dirs or [f"give/set{k}" for k in range(sets)]), *names], env=env)
-WAYS = ["signs 1500", "average 1000", "average 1500", "average 3000", "codes 300", "codes 500", "codes 500 half", "codes 1000", "then 4 bits 100", "then 4 bits 150", "then 4 bits 150 half", "then 2 bits 150", "then 5 bits 150"]
-RUN = [0]
+def evidence(sets, ways, dirs=None, env=None, new=False):
+    """The lists of bin/lab joined to the engine's keyword lists: is the judged passage among the 150, and among the best 10?
+    new: the questions never used, which stand behind the 7,080 others in every list."""
+    names = [f"{sets} exact", f"{sets} signs 3000"] + [w if w.startswith("fault") else f"{sets} {w}" for w in ways]; at = "lists"
+    if new:
+        at = "lists-new"; os.makedirs(at, exist_ok=True)
+        for n in names:
+            with open(f"lists/{n}", "rb") as f: f.seek(7080 * 400); open(f"{at}/{n}", "wb").write(f.read())
+    step(["bin/kbm", "lists", str(sets), *(dirs or [f"{'new' if new else 'give/set'}{k}" for k in range(sets)]), *[f"{at}/{n}" for n in names]], env=env)
+WAYS = ["signs 1500", "average 1500", "codes 500", "codes 700", "codes 1000", "codes 1000 half", "then 4 bits 150", "then 4 bits 150 half", "then 2 bits 300"]
+FAULTS = ["fault none", "fault five removed", "fault copies of 1% of the rows exchanged", "fault copies of another set", "fault names of the results shifted by one"]
+RUN = [1000]
 def fresh(env=None): RUN[0] += 1; return {"VB_RUN": str(RUN[0]), "VB_DO": "speed", **(env or {})}
-def rounds(ways, times=3, env=None):
-    """Every way once a round, the order turned by one from round to round, every run with questions of its own."""
-    for r in range(times):
-        for i in range(len(ways)): ways[(i + r) % len(ways)](fresh(env))
+def rounds(ways, times=3, env=None, seed=1):
+    """Every way once a round, in a new random order each round (fixed seed), every run with questions of its own."""
+    r = random.Random(seed)
+    for t in range(times):
+        order = list(range(len(ways))); r.shuffle(order); note(step="round", number=t + 1, order=order)
+        for i in order: ways[i](fresh(env))
+def colds(ways, times=3, env=None, seed=2):
+    r = random.Random(seed)
+    for t in range(times):
+        order = list(range(len(ways))); r.shuffle(order)
+        for i in order: cold(ways[i], env)
 def killed(prog, times, *args):
     """Starts a writer, kills it at a random moment, looks what is left. The first copy is put back when it no longer opens."""
     keep = "ix/keep"; r = random.Random(5); prog_cmd = {"us": ["bin/us"], "lance": ["bin/lance"], "fa": [py, f"{here}/fa.py"]}[prog]; cfg = args[0]

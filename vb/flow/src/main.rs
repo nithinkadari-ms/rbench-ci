@@ -140,7 +140,7 @@ fn held(set: usize, signs: bool, middle: bool) -> Result<Held> {
 }
 
 /// The last look, in different forms. Four places at the database, as in the design.
-struct Last { hands: Mutex<Vec<postgres::Client>>, free: Condvar, kind: String }
+struct Last { hands: Mutex<Vec<postgres::Client>>, free: Condvar, kind: String, show: std::sync::atomic::AtomicBool }
 
 impl Last {
     fn open(kind: &str, ahead: usize) -> Result<Self> {
@@ -153,7 +153,7 @@ impl Last {
             if kind.ends_with(".bitmap") { c.batch_execute("SET enable_indexscan = off; SET enable_seqscan = off")?; }
             Ok(c)
         }).collect::<Result<_>>()?;
-        Ok(Self { hands: Mutex::new(hands), free: Condvar::new(), kind: kind.to_string() })
+        Ok(Self { hands: Mutex::new(hands), free: Condvar::new(), kind: kind.to_string(), show: true.into() })
     }
     fn best(&self, q: &[f32], ids: &[u32], k: usize) -> Result<Vec<u32>> {
         let mut ids = ids.to_vec();
@@ -171,21 +171,32 @@ impl Last {
         };
         drop(hands);
         let k = k as i64;
+        let show = self.show.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let ask = |c: &mut postgres::Client, sql: &str, with: &[&(dyn postgres::types::ToSql + Sync)]| {
+            if show {
+                // The names of the steps only, and the pages touched, once a program.
+                let rows = c.query(&format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"), with)?;
+                let steps: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).filter(|l| l.contains("->") || l.contains("Scan") || l.contains("Limit")).map(|l| l.trim().chars().take(70).collect()).collect();
+                let buffers = rows.iter().map(|r| r.get::<_, String>(0)).find(|l| l.contains("Buffers")).unwrap_or_default();
+                say(json!({"step": "plan", "last": self.kind, "candidates": ids.len(), "steps": steps, "pages": buffers.trim()}));
+            }
+            c.query(sql, with)
+        };
         let out = if matches!(table, "today" | "sorted") {
             let files: Vec<uuid::Uuid> = ids.iter().map(|i| file_id(*i as usize / ROWS, *i as usize % ROWS / PER_FILE)).collect();
             let ords: Vec<i32> = ids.iter().map(|i| (*i as usize % ROWS % PER_FILE) as i32).collect();
-            c.query("WITH c AS MATERIALIZED (SELECT * FROM unnest($2::uuid[], $3::integer[]) AS t(file_id, ordinal))
+            ask(&mut c, "WITH c AS MATERIALIZED (SELECT * FROM unnest($2::uuid[], $3::integer[]) AS t(file_id, ordinal))
                 SELECT f.set_no::bigint * 600000 + f.number * 60 + l.ordinal FROM c JOIN leaves l ON l.file_id = c.file_id AND l.version = 1 AND l.ordinal = c.ordinal
                 JOIN files f ON f.id = l.file_id AND f.version = l.version WHERE f.status = 'ready' ORDER BY l.embedding <=> $1, l.file_id, l.ordinal LIMIT $4", &[q, &files, &ords, &k])
         } else {
             let ids: Vec<i64> = ids.iter().map(|i| i64::from(*i)).collect();
-            // ".ahead": all rows in one bitmap scan, which reads ahead; otherwise one index look-up a candidate.
-            let sql = if self.kind.ends_with(".ahead") || self.kind.ends_with(".bitmap") {
+            // ".bitmap" (and ".any", the same statement without the switch): all rows in one scan; otherwise one index look-up a candidate.
+            let sql = if self.kind.contains('.') {
                 format!("WITH h AS MATERIALIZED (SELECT rid, file_id, v <=> $1 AS d FROM {table} WHERE rid = ANY($2::bigint[])) SELECT h.rid FROM h JOIN files f ON f.id = h.file_id WHERE f.status = 'ready' ORDER BY h.d, h.rid LIMIT $3")
             } else {
                 format!("WITH c AS MATERIALIZED (SELECT unnest($2::bigint[]) AS rid) SELECT h.rid FROM c JOIN {table} h ON h.rid = c.rid JOIN files f ON f.id = h.file_id WHERE f.status = 'ready' ORDER BY h.v <=> $1, h.rid LIMIT $3")
             };
-            c.query(sql.as_str(), &[q, &ids, &k])
+            ask(&mut c, sql.as_str(), &[q, &ids, &k])
         };
         self.hands.lock().unwrap().push(c);
         self.free.notify_one();
@@ -193,39 +204,41 @@ impl Last {
     }
 }
 
-/// (score, set and row) of the `k` best places of one set.
-fn first(h: &Held, set: usize, q: &[f32], glance: usize, middle: usize, k: usize) -> Vec<(f32, u32)> {
-    let id = |p: u32| (set * ROWS) as u32 + h.rows[p as usize];
-    let Some(codec) = &h.codec else {
+/// What the first step hands over from all sets together: the `k` best, by set and row. With 4-bit copies the estimates of all sets
+/// are joined first, and `middle` of them in all are read from the files.
+fn first(all: &[Held], q: &[f32], glance: usize, middle: usize, k: usize) -> Vec<u32> {
+    let id = |s: usize, p: u32| (s * ROWS) as u32 + all[s].rows[p as usize];
+    if all[0].codec.is_none() {
         let own: Vec<u64> = q.chunks(64).map(|c| c.iter().enumerate().fold(0, |w, (i, x)| w | u64::from(*x > 0.0) << i)).collect();
-        return rq::nearest(&h.bits, WORDS, &own, k).into_iter().map(|x| (x.0 as f32, id(x.1))).collect();
-    };
-    let a = codec.ask(q);
-    let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-    let mut near: Vec<(f32, u32)> = rq::nearest(&h.bits, WORDS, &a.bits, glance).into_iter().map(|(_, p)| (rq::near_one(&a, &h.bits[p as usize * WORDS..(p as usize + 1) * WORDS], h.f[p as usize]), p)).collect();
-    let keep = if h.four.is_some() { middle } else { k };
-    if near.len() > keep {
-        near.select_nth_unstable_by(keep, order);
-        near.truncate(keep);
+        return merge(all.iter().enumerate().flat_map(|(s, h)| rq::nearest(&h.bits, WORDS, &own, k).into_iter().map(move |x| (x.0 as f32, id(s, x.1)))).collect(), k);
     }
-    if let Some(file) = &h.four {
-        near.sort_unstable_by_key(|x| x.1);
+    let asked: Vec<_> = all.iter().map(|h| h.codec.as_ref().unwrap().ask(q)).collect();
+    let order = |a: &(f32, usize, u32), b: &(f32, usize, u32)| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2)));
+    let cut = |near: &mut Vec<(f32, usize, u32)>, k: usize| if near.len() > k { near.select_nth_unstable_by(k, order); near.truncate(k); };
+    let keep = if middle > 0 { middle } else { k };
+    let mut near: Vec<(f32, usize, u32)> = Vec::new();
+    for (s, (h, a)) in all.iter().zip(&asked).enumerate() {
+        let mut mine: Vec<(f32, usize, u32)> = rq::nearest(&h.bits, WORDS, &a.bits, glance).into_iter().map(|(_, p)| (rq::near_one(a, &h.bits[p as usize * WORDS..(p as usize + 1) * WORDS], h.f[p as usize]), s, p)).collect();
+        cut(&mut mine, keep);
+        near.extend(mine);
+    }
+    cut(&mut near, keep);
+    if middle > 0 {
+        near.sort_unstable_by_key(|x| (x.1, x.2));
+        let at = |x: &(f32, usize, u32)| all[x.1].rows[x.2 as usize] as usize * MORE;
         for x in &near {
-            let _ = file.advise_range(Advice::WillNeed, h.rows[x.1 as usize] as usize * MORE, MORE);
+            let _ = all[x.1].four.as_ref().unwrap().advise_range(Advice::WillNeed, at(x), MORE);
         }
         let mut room = Vec::with_capacity(DIMS);
         for x in &mut near {
-            let at = h.rows[x.1 as usize] as usize * MORE;
-            let c = &file[at..at + MORE];
+            let from = at(x);
+            let c = &all[x.1].four.as_ref().unwrap()[from..from + MORE];
             let f = std::array::from_fn(|i| f32::from_le_bytes(c[DIMS / 2 + 4 * i..DIMS / 2 + 4 * i + 4].try_into().unwrap()));
-            x.0 = rq::near_packed4(&a, &c[..DIMS / 2], f, &mut room);
+            x.0 = rq::near_packed4(&asked[x.1], &c[..DIMS / 2], f, &mut room);
         }
-        if near.len() > k {
-            near.select_nth_unstable_by(k, order);
-            near.truncate(k);
-        }
+        cut(&mut near, k);
     }
-    near.into_iter().map(|x| (x.0, id(x.1))).collect()
+    near.into_iter().map(|x| id(x.1, x.2)).collect()
 }
 
 fn main() -> Result<()> {
@@ -240,23 +253,25 @@ fn main() -> Result<()> {
             let db = Last::open(last, num(&a, 7, 0))?;
             let name = json!({"lib": a[1], "glance": if signs { 0 } else { glance }, "four_bits_for": middle, "k": k, "last": last, "ahead": num(&a, 7, 0)});
             measure(name, sets, 100, start, &|q, n| {
-                let mut near = Vec::new();
-                for (s, h) in all.iter().enumerate() {
-                    near.extend(first(h, s, q, glance, middle, k));
-                }
-                db.best(q, &merge(near, k), n)
+                db.best(q, &first(&all, q, glance, middle, k), n)
             })?;
         }
-        // plan: which way Postgres takes for the reading ahead, by the names of its steps
-        "plan" => {
+        // spoil WHAT: a planted fault for the check of the whole flow. Two rows of every hundred of set 0 carry each other's vectors.
+        "spoil" => {
             let mut c = pg()?;
-            let ids: Vec<i64> = (0..500).map(|i| i * 1_171 % rows() as i64).collect();
-            let v = pgvector::Vector::from(vec![1.0f32; DIMS]);
-            for off in [false, true] {
-                if off { c.batch_execute("SET enable_indexscan = off; SET enable_seqscan = off")?; }
-                let rows = c.query("EXPLAIN SELECT rid, v <=> $1 FROM full_in WHERE rid = ANY($2::bigint[])", &[&v, &ids])?;
-                say(json!({"step": "plan", "bitmap_asked": off, "steps": rows.iter().map(|r| r.get::<_, String>(0).split("  (").next().unwrap_or("").split(" on ").next().unwrap_or("").trim().to_string()).filter(|s| !s.contains("Cond")).collect::<Vec<_>>()}));
-            }
+            let n = match a[1].as_str() {
+                "full_in" | "half_in" => c.execute(&format!("WITH s AS (SELECT a.rid, b.v FROM {0} a JOIN {0} b ON b.rid = CASE WHEN a.rid % 100 = 0 THEN a.rid + 37 ELSE a.rid - 37 END WHERE a.rid < {ROWS} AND a.rid % 100 IN (0, 37)) UPDATE {0} t SET v = s.v FROM s WHERE t.rid = s.rid", a[1]), &[])?,
+                "leaves" => c.execute("WITH m AS (SELECT l.file_id, l.ordinal, l.embedding, f.number * 60 + l.ordinal AS r FROM leaves l JOIN files f ON f.id = l.file_id WHERE f.set_no = 0 AND (f.number * 60 + l.ordinal) % 100 IN (0, 37)),
+                    s AS (SELECT a.file_id, a.ordinal, b.embedding FROM m a JOIN m b ON b.r = CASE WHEN a.r % 100 = 0 THEN a.r + 37 ELSE a.r - 37 END) UPDATE leaves t SET embedding = s.embedding FROM s WHERE t.file_id = s.file_id AND t.ordinal = s.ordinal", &[])?,
+                _ => {
+                    let mut b = std::fs::read("ix/four0")?;
+                    let n = b.len() / MORE;
+                    for i in (0..n - 50).step_by(100) { for j in 0..MORE { b.swap(i * MORE + j, (i + 37) * MORE + j); } }
+                    std::fs::write("ix/four0", b)?;
+                    n as u64 / 50
+                }
+            };
+            say(json!({"step": "spoiled", "what": a[1], "rows": n}));
         }
         _ => return Err(anyhow!("unknown")),
     }

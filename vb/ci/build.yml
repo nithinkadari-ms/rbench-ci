@@ -1,0 +1,60 @@
+name: vec
+on:
+  push:
+    branches: [vec-fair]
+permissions:
+  contents: read
+  actions: read
+env:
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  VECTORS: "52730881687"
+  QUESTIONS: "52693871856"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  build:
+    if: "!contains(github.event.head_commit.message, 'only evidence')"
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { prog: [@@PROGS@@] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        if: matrix.prog == 'ours'
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src, sparse-checkout: eval/kbm/src }
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+      - uses: actions/cache@v4
+        if: matrix.prog != 'ours'
+        with: { path: "vb/${{ matrix.prog }}/target\n~/.cargo/registry\n~/.cargo/git", key: "vec-${{ matrix.prog }}-${{ hashFiles(format('vb/{0}/**', matrix.prog), 'vb/common/**') }}", restore-keys: "vec-${{ matrix.prog }}-" }
+      - name: Build
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1
+          [ ${{ matrix.prog }} = lance ] && { sudo apt-get install -y protobuf-compiler > /dev/null 2>&1; }
+          cd vb/${{ matrix.prog }}; [ ${{ matrix.prog }} = lab ] && { (cd ../rq; cargo test --release 2>&1 | grep -A2 "test result\|panicked" ; rm -rf target Cargo.lock); }; t=$(date +%s)
+          timeout 80m cargo build --release > build.log 2>&1 || { grep -c Compiling build.log; tail -2 build.log | cut -c1-200; grep -E '^error' -A14 build.log | head -170; exit 1; }
+          strip -o small target/release/${{ matrix.prog }}; echo "{\"built\": \"${{ matrix.prog }}\", \"seconds\": $(( $(date +%s) - t )), \"stripped_kb\": $(( $(stat -c %s small) / 1024 ))}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in small -out bin.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: "bin-${{ matrix.prog }}", path: "vb/${{ matrix.prog }}/bin.enc", retention-days: 5 }
+  kbm:
+    if: contains(github.event.head_commit.message, 'evidence')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, path: pub }
+      - uses: actions/checkout@v4
+        with: { repository: nithinkadari55/Contextual, ref: cb67023ab2af01028f9d613de3345a0eebc3a63a, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false, path: src }
+      - uses: actions/download-artifact@v4
+        with: { name: deps, path: deps, run-id: "52693871856", github-token: "${{ github.token }}" }
+      - run: |
+          rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; cd src/eval/kbm
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in ../../../deps/deps.enc | zstd -dc | tar xf -
+          cat ../../../pub/vb/lists.rs >> src/acc.rs
+          sed -i 's/passage_files(dir, 60, None)?/passage_files(dir, std::env::var("KBM_PER_FILE").ok().and_then(|v| v.parse().ok()).unwrap_or(60), None)?/' src/acc.rs
+          sed -i 's/^        other => anyhow::bail/        Some("lists") => { let d = n(1)?; acc::lists(\&a[2..2 + d].iter().map(PathBuf::from).collect::<Vec<_>>(), \&a[2 + d..]) }\n&/' src/main.rs
+          cargo build --release > build.log 2>&1 || { echo "errors: $(grep -cE '^error' build.log)"; grep -E '^error' build.log | cut -c1-160 | head; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in target/release/kbm -out ../../../bin.enc; echo '{"built": "kbm"}'
+      - uses: actions/upload-artifact@v4
+        with: { name: bin-kbm, path: bin.enc, retention-days: 5 }

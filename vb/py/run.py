@@ -98,6 +98,14 @@ def evidence(sets, ways, dirs=None, env=None, new=False):
     step(["bin/kbm", "lists", str(sets), *(dirs or [f"{'new' if new else 'give/set'}{k}" for k in range(sets)]), *[f"{at}/{n}" for n in names]], env=env)
 WAYS = ["signs 1500", "average 1500", "codes 500", "codes 700", "codes 1000", "codes 1000 half", "then 4 bits 150", "then 4 bits 150 half", "then 2 bits 300"]
 FAULTS = ["fault none", "fault five removed", "fault copies of 1% of the rows exchanged", "fault copies of another set", "fault names of the results shifted by one"]
+def st(*a, **k): return step(["bin/step", *map(str, a)], **k)
+SEED = int(os.environ.get("GITHUB_RUN_ID", "1"))
+def hog(leave_gb):
+    """Holds memory so that only this much is left for the database, the program and the system's file cache."""
+    open("hog.c", "w").write("#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(int c,char**v){size_t n=atoll(v[1]);char*p=mmap(0,n,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(p==MAP_FAILED||mlock(p,n)){puts(\"no\");return 1;}memset(p,1,n);puts(\"held\");fflush(stdout);pause();}\n")
+    subprocess.run(["gcc", "-O1", "hog.c", "-o", "hog"], check=True); drop(); free = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) * 1024; n = free - int(leave_gb * 2**30)
+    p = subprocess.Popen(["sudo", "./hog", str(n)], stdout=subprocess.PIPE, text=True); assert p.stdout.readline().strip() == "held", "memory not held"; note(step="memory held", gb=round(n / 2**30, 1), left_gb=round(int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) / 2**20, 1)); return p
+def let_go(): subprocess.run(["sudo", "pkill", "-x", "hog"])
 RUN = [1000]
 def fresh(env=None): RUN[0] += 1; return {"VB_RUN": str(RUN[0]), "VB_DO": "speed", **(env or {})}
 def rounds(ways, times=3, env=None, seed=1):

@@ -340,6 +340,11 @@ fn main() -> Result<()> {
                         out.push(("average".into(), 1500, last(rq::nearest(&kinds[1].bits, kinds[1].words, &m, 1500).into_iter().map(|x| x.1).collect())));
                         let two = twice(&kinds[2], &c.ask(q), 6000);
                         for k in [300, 500, 1000] { out.push(("codes".into(), k, last(two.iter().take(k).map(|x| x.1).collect()))); }
+                        let asked = c.ask(q);
+                        let mut code = vec![0u8; dims];
+                        let mut four: Vec<(f32, u32)> = two.iter().take(MIDDLE).map(|x| { let f = c.more(&c.turn(v.row(from + x.1 as usize)), 4, &mut code); (rq::near_more(&asked, &code, 4, f), x.1) }).collect();
+                        four.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        out.push(("then 4 bits".into(), 150, last(four.iter().take(150).map(|x| x.1).collect())));
                         done.lock().unwrap().insert(i, out);
                     }
                     Ok(())

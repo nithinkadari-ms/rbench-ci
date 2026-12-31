@@ -1,0 +1,19 @@
+[workspace]
+[package]
+name = "step"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+vb = { path = "../common" }
+rq = { path = "../rq" }
+crc32fast = "1"
+memmap2 = "0.9"
+postgres = { version = "0.19", features = ["with-uuid-1"] }
+pgvector = { version = "0.4", features = ["postgres"] }
+uuid = "1"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+[profile.release]
+debug = false
+codegen-units = 1

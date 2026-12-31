@@ -485,7 +485,7 @@ pub fn life(name: Value, index: &dyn Live, exact: &dyn Fn(&[bool]) -> Result<Vec
         during("tidy", &|| {
             let t = Instant::now();
             index.tidy()?;
-            Ok(json!({"seconds": t.elapsed().as_secs_f64().round()}))
+            Ok(json!({"seconds": (t.elapsed().as_secs_f64() * 10.0).round() / 10.0}))
         })?;
         check(&format!("{share}% deleted and tidied"), &alive)?;
     }

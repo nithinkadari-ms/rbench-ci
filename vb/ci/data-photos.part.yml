@@ -1,0 +1,14 @@
+  photos:
+    needs: other
+    strategy: { fail-fast: false, max-parallel: 5, matrix: { part: [0, 1, 2, 3, 4] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: |
+          [ -n "$ARTIFACT_KEY" ] || exit 1; pip install -q torch --index-url https://download.pytorch.org/whl/cpu > /dev/null; pip install -q transformers sentence-transformers pillow numpy sentencepiece protobuf > /dev/null
+          python3 vb/py/prep_images.py ${{ matrix.part }} p 2> err.txt || { tail -2 err.txt | cut -c1-200; exit 1; }
+          tar cf - p | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out p.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: "p-${{ matrix.part }}", path: p.enc, retention-days: 5, compression-level: 0 }

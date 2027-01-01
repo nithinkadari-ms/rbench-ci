@@ -1,5 +1,5 @@
 name: mw
-run-name: "language smoke: zh"
+run-name: "languages: one folding for all"
 on:
   push:
     branches: [idea-meili-words]
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   DATA: ""
-  BIN: ""
+  BIN: "53129332224"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -47,8 +47,8 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 4
-      matrix: { set: [{"n":"zh","l":"zh","r":200}] }
+      max-parallel: 2
+      matrix: { set: [{"n":"zh-th","l":"zh th","r":200},{"n":"ja-ko","l":"ja ko","r":200},{"n":"de-en","l":"de en","r":200}] }
     name: ${{ matrix.set.n }}
     runs-on: ubuntu-latest
     timeout-minutes: 330

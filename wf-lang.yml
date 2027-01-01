@@ -47,7 +47,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix: { set: @@SETS@@ }
     name: ${{ matrix.set.n }}
     runs-on: ubuntu-latest

@@ -210,8 +210,8 @@ fn main() -> anyhow::Result<()> {
         let chunk = ids(&ix.ours(&content, true, false));
         let vec: Vec<u32> = dense[i].iter().take(TOP).map(|x| x.0).collect();
         let absent: Vec<&String> = r.keywords.iter().filter(|w| !bm25.contains_word(w).unwrap_or(true)).collect();
-        let gone: Vec<&String> = absent.iter().copied().filter(|w| w.chars().count() >= 5 && !lower.iter().any(|t| t.contains(w.as_str()))).collect();
-        let fuzzy = if gone.is_empty() || keyword.is_empty() { Vec::new() } else { ids(&ix.ours(&gone.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "), false, true)) };
+        let gone: Vec<&String> = absent.iter().copied().filter(|w| w.chars().count() >= 5 && !lower.iter().any(|t| t.contains(&w[..]))).collect();
+        let fuzzy = if gone.is_empty() || keyword.is_empty() { Vec::new() } else { ids(&ix.ours(&gone.iter().map(|w| &w[..]).collect::<Vec<_>>().join(" "), false, true)) };
         let all = fuse(&[&keyword, &chunk, &fuzzy], &vec, &[]);
         let mine: Vec<u32> = all.iter().take(POOL).copied().collect();
         let held: Vec<u32> = today.iter().skip(POOL.min(all.len())).copied().collect();

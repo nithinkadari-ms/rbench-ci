@@ -74,7 +74,7 @@ for k, l in sets.items():
 import numpy as np, torch
 from sentence_transformers import SentenceTransformer
 torch.set_num_threads(os.cpu_count()); t0 = time.time()
-m = SentenceTransformer("BAAI/bge-base-en-v1.5" if len(docs) < 100000 else "BAAI/bge-small-en-v1.5"); m.max_seq_length = 256
+m = SentenceTransformer("BAAI/bge-base-en-v1.5" if len(docs) < 10000 else "BAAI/bge-small-en-v1.5"); m.max_seq_length = 256
 enc = lambda t: m.encode(t, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
 text = [(a + "\n" if a else "") + t for _, a, t in docs]; order = np.argsort([len(x) for x in text], kind="stable"); v = np.empty((len(docs), m.get_sentence_embedding_dimension()), np.float32)
 for s in range(0, len(order), 6400):

@@ -75,7 +75,9 @@ impl Index<'_> {
     fn ours(&self, q: &str, body_only: bool, fuzzy: bool) -> Vec<(u32, f32)> {
         let w = if body_only { 0.0 } else { 1.0 };
         let b = FieldBoosts { separate: true, heading: w, title: w, path: w, caption: w, meta: w, ident: w, subtokens: 0.0 };
-        self.bm25.search_fields(q, TOP, &b, fuzzy, Some(&self.stats)).unwrap().into_iter().map(|h| (h.ordinal, h.score)).collect()
+        let mut l: Vec<(u32, f32)> = self.bm25.search_fields(q, TOP, &b, fuzzy, Some(&self.stats)).unwrap().into_iter().map(|h| (h.ordinal, h.score)).collect();
+        l.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))); // as the engine merges the lists of its files
+        l
     }
     /// The clauses our keyword list has for `q` (all fields, or the body alone), and the groups on top.
     fn clauses(&self, q: &str, groups: &[Group], body_only: bool) -> Vec<Clause> {
@@ -230,6 +232,7 @@ fn main() -> anyhow::Result<()> {
             for x in &held { if !p.contains(x) { p.push(*x) } }
             if p != today { v.insert(name.to_string(), json!(p)); }
         };
+        put("0 today, 20 more of our own", all.iter().take(POOL + 20).copied().collect(), true); // the yardstick for every "+"
         put("today without spelling", fuse(&[&keyword, &chunk], &vec, &[]), false);
         // Lists with groups: as the spelling list (a), or in place of all keyword lists (b).
         let mut with = |name: &str, groups: &[Group], put: &mut dyn FnMut(&str, Vec<u32>, bool)| {

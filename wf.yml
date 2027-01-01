@@ -47,7 +47,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix: { set: @@SETS@@ }
     name: ${{ matrix.set.n }}
     runs-on: ubuntu-latest
@@ -61,7 +61,7 @@ jobs:
         with: { name: bin, path: bin }
       - name: Tools
         run: |
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers numpy
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q "sentence-transformers[onnx]" numpy
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in bin/bin.enc | tar xzf - -C bin; lscpu | grep 'Model name'
       - name: Data
         run: |

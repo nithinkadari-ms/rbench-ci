@@ -8,9 +8,9 @@ permissions:
 env:
   ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
   GH_TOKEN: ${{ github.token }}
-  VECTORS: "53013016294"
+  VECTORS: "@@DATA@@"
   QUESTIONS: "52693871856"
-  BINS: "ours:53013086239 step:53016237561 @@BINS@@"
+  BINS: "@@BINS@@"
   QDRANT: 59dc45d1027ff33546093a6448b28a53d719544b
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -30,7 +30,7 @@ jobs:
             git init -q qdrant; cd qdrant; git fetch -q --depth 1 https://github.com/qdrant/qdrant $QDRANT; git checkout -q FETCH_HEAD; cd ../vb/lab; F="--features tq"
           else rustup toolchain install 1.97.1 --profile minimal > /dev/null 2>&1; rustup default 1.97.1 > /dev/null 2>&1; cd vb/qd; F=""; fi
           one() { cargo build --release $F --target-dir $1 > build.log 2>&1 || { grep -E '^error' -A12 build.log | head -150; tail -3 build.log | cut -c1-300; exit 1; }; }
-          one t; mkdir -p ../../give-bin; if [ ${{ matrix.prog }} = tq ]; then cp t/release/lab ../../give-bin/tq; else cp t/release/qd ../../give-bin/qd; RUSTFLAGS="-C target-cpu=x86-64-v3" one t3; cp t3/release/qd ../../give-bin/qd3; fi
+          one t; mkdir -p ../../give-bin; if [ ${{ matrix.prog }} = tq ]; then cp t/release/lab ../../give-bin/tq; else cp t/release/qd ../../give-bin/qd; RUSTFLAGS="-C target-cpu=x86-64-v3" one t3; cp t3/release/qd ../../give-bin/qd3; cd ../step; one t; cp t/release/step ../../give-bin/step; cd ../qd; fi
           cd ../../give-bin; strip *; ls -l | awk '{print $5, $9}'; for x in *; do openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in $x -out $x.enc; rm $x; done
       - uses: actions/upload-artifact@v4
         with: { name: "bin-${{ matrix.prog }}", path: give-bin, retention-days: 7 }

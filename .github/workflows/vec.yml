@@ -10,7 +10,7 @@ env:
   GH_TOKEN: ${{ github.token }}
   VECTORS: "53101143641"
   QUESTIONS: "52693871856"
-  BINS: "qd:here"
+  BINS: "qd:53104316138"
   QDRANT: 59dc45d1027ff33546093a6448b28a53d719544b
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -37,7 +37,7 @@ jobs:
   measure:
     needs: build
     if: "!cancelled() && contains(github.event.head_commit.message, 'run')"
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [qd_a] } }
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [qd_b] } }
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:

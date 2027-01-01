@@ -21,8 +21,8 @@ import torch
 from sentence_transformers import CrossEncoder
 torch.set_num_threads(4); docs = [json.loads(l) for l in open(f"{d}/corpus.jsonl", encoding="utf-8")]
 ce = CrossEncoder("cross-encoder/ms-marco-MiniLM-L12-v2", max_length=320, backend="onnx", model_kwargs={"file_name": "onnx/model_quint8_avx2.onnx"})
-seldom = [w for w in ways if sum(w in p for p in pools) < 0.5 * len(pools)]; often = [w for w in ways if w not in seldom and ("sum" in w or "own voice" in w or "+" in w or "rule, in" in w or w[0] == "0")]
-pick = [i for i, p in enumerate(pools) if any(w in p for w in seldom)]; random.Random(1).shuffle(pick); pick = pick[:most]; some = set(random.Random(2).sample(range(len(pools)), min(len(pools), most // 3)))
+seldom = [w for w in ways if w[0] in "0123t" and w not in ("1 any letter a", "1 any letter b", "1 two letters a")]; often = [w for w in ways if w[0] in "45"]
+pick = [i for i, p in enumerate(pools) if any(w in p for w in seldom if w[0] in "123")]; random.Random(1).shuffle(pick); pick = pick[:most]; some = set(random.Random(2).sample(range(len(pools)), min(len(pools), most // 3)))
 sc, t0 = {}, time.time(); pairs = []
 for i in sorted(set(pick) | some):
     u = set(pools[i]["today"])

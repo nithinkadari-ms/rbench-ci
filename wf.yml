@@ -1,0 +1,75 @@
+name: mw
+run-name: "@@NOTE@@"
+on:
+  push:
+    branches: [idea-meili-words]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: mw
+  cancel-in-progress: true
+env:
+  DATA: "@@DATA@@"
+  BIN: "@@BIN@@"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v4
+        if: env.BIN == ''
+        with: { repository: nithinkadari55/Contextual, ref: 1c740f0fcbdc7ccfbf2cda105f991f7a1d8fce2a, path: engine, ssh-key: "${{ secrets.SRC_KEY }}", persist-credentials: false }
+      - uses: actions/cache@v4
+        if: env.BIN == ''
+        with: { path: "mw/target\n~/.cargo/registry", key: mw-1 }
+      - name: Build
+        run: |
+          if [ -n "$BIN" ]; then gh run download "$BIN" -R ${{ github.repository }} -n bin -D b; cp b/bin.enc bin.enc
+          else
+            cp engine/rust-toolchain.toml mw/; cp engine/Cargo.lock mw/Cargo.lock; cd mw; rustup toolchain install > /dev/null 2>&1
+            cargo build --release --message-format short > build.log 2>&1 || { grep -E '^src/|^error' build.log | cut -c1-400 | head -60; exit 1; }
+            tar czf - -C target/release mw | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out ../bin.enc
+          fi
+      - uses: actions/upload-artifact@v4
+        with: { name: bin, path: bin.enc, retention-days: 5 }
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: { set: @@SETS@@ }
+    name: ${{ matrix.set.n }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin, path: bin }
+      - name: Tools
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers numpy
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in bin/bin.enc | tar xzf - -C bin; lscpu | grep 'Model name'
+      - name: Data
+        run: |
+          if [ -n "$DATA" ] && gh run download "$DATA" -R ${{ github.repository }} -n "d-${{ matrix.set.n }}" -D e; then openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in e/d.enc | tar xzf -; cat d/data.txt
+          else
+            docker run -d -p 7700:7700 -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:latest > /dev/null; sleep 8; curl -s localhost:7700/version | cut -c1-200; mkdir -p d
+            python mw/py/data.py ${{ matrix.set.n }} d ${{ matrix.set.q }} 2> err.txt | tee d/data.txt; [ "${PIPESTATUS[0]}" = 0 ] || { tail -5 err.txt; exit 1; }
+          fi
+          tar czf - d | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out d.enc
+      - uses: actions/upload-artifact@v4
+        with: { name: "d-${{ matrix.set.n }}", path: d.enc, retention-days: 3, compression-level: 0 }
+      - name: Lists
+        run: for s in typo compound plain; do bin/mw d $s p-$s.json 2> err.txt || { tail -3 err.txt | cut -c1-300; exit 1; }; done
+      - name: Judge
+        run: for s in typo compound plain; do python mw/py/judge.py d $s p-$s.json ${{ matrix.set.r }} 2> err.txt || { tail -5 err.txt; exit 1; }; done

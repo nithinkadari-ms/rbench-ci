@@ -1,0 +1,20 @@
+[package]
+name = "mw"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+contextual-core = { path = "../engine/crates/contextual-core" }
+contextual-index = { path = "../engine/crates/contextual-index" }
+contextual-parse = { path = "../engine/crates/contextual-parse" }
+contextual-retrieve = { path = "../engine/crates/contextual-retrieve" }
+tantivy = "0.27"
+serde_json = "1"
+anyhow = "1"
+uuid = "1"
+
+[profile.release]
+debug = false
+
+[workspace]

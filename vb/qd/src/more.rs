@@ -44,6 +44,56 @@ mod x86 {
             *o = _mm512_reduce_add_epi64(_mm512_add_epi64(_mm512_add_epi64(d(0), d(1)), d(2))) as u16;
         }
     }
+
+    /// The sum of the question's numbers whose bit is set, 16 numbers a step: in place of 192 look-ups in a table of 196 KB.
+    #[target_feature(enable = "avx512f")]
+    pub fn sum_v4(turned: &[f32], bits: &[u64]) -> f32 {
+        let mut s = [_mm512_setzero_ps(); 4];
+        for (w, q) in bits.iter().zip(turned.chunks_exact(64)) {
+            for i in 0..4 {
+                let x = unsafe { _mm512_loadu_ps(q[i * 16..i * 16 + 16].as_ptr()) };
+                s[i] = _mm512_mask_add_ps(s[i], (w >> (16 * i)) as u16, s[i], x);
+            }
+        }
+        _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s[0], s[1]), _mm512_add_ps(s[2], s[3])))
+    }
+
+    static LANES: [[u32; 8]; 256] = { let mut t = [[0u32; 8]; 256]; let mut i = 0; while i < 256 { let mut b = 0; while b < 8 { if i >> b & 1 == 1 { t[i][b] = u32::MAX; } b += 1; } i += 1; } t };
+
+    #[target_feature(enable = "avx2")]
+    pub fn sum_v3(turned: &[f32], bits: &[u64]) -> f32 {
+        let mut s = [_mm256_setzero_ps(); 4];
+        for (w, q) in bits.iter().zip(turned.chunks_exact(64)) {
+            for (i, b) in w.to_le_bytes().into_iter().enumerate() {
+                let (x, m) = unsafe { (_mm256_loadu_ps(q[i * 8..i * 8 + 8].as_ptr()), _mm256_loadu_ps(LANES[b as usize].as_ptr().cast())) };
+                s[i & 3] = _mm256_add_ps(s[i & 3], _mm256_and_ps(x, m));
+            }
+        }
+        let t = _mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3]));
+        let mut o = [0f32; 8];
+        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), t) };
+        o.iter().sum()
+    }
+
+    pub fn ahead(p: &[u64]) { for i in [0, 8, 16] { unsafe { _mm_prefetch::<_MM_HINT_T0>(p[i..].as_ptr().cast()) } } }
+}
+
+/// The same estimate as `near_one`, added up in another order: it may differ in the last bits.
+fn near_fast(k: Kernel, q: &rq::Asked, rows: &[(u16, u32)], h: &Held, out: &mut Vec<(f32, u32)>) {
+    #[cfg(target_arch = "x86_64")]
+    if k != Kernel::Plain {
+        let all: f32 = q.turned.iter().sum();
+        let row = |p: u32| &h.bits[p as usize * WORDS..(p as usize + 1) * WORDS];
+        for (i, (_, p)) in rows.iter().enumerate() {
+            if let Some(n) = rows.get(i + 8) { x86::ahead(row(n.1)); }
+            let s = unsafe { if k == Kernel::V4 { x86::sum_v4(&q.turned, row(*p)) } else { x86::sum_v3(&q.turned, row(*p)) } };
+            let f = h.f[*p as usize];
+            out.push((f[0] + q.far - 2.0 * f[1] * (2.0 * s - all), h.rows[*p as usize]));
+        }
+        return;
+    }
+    let _ = k;
+    near_plain(q, rows, h, out);
 }
 
 fn kernel(name: &str) -> Kernel {
@@ -130,7 +180,7 @@ struct State { waiting: VecDeque<Arc<Req>>, running: Vec<Running>, over: bool }
 
 /// split: a pass is divided over all free processors. share: so many waiting requests go into one pass.
 #[derive(Clone, Copy)]
-struct Plan { kernel: Kernel, split: bool, share: usize, keep: usize }
+struct Plan { kernel: Kernel, glance: bool, split: bool, share: usize, keep: usize }
 
 struct Scanner { all: Arc<Vec<Held>>, plan: Plan, state: Mutex<State>, wake: Condvar, passes: AtomicU64, asked: AtomicU64 }
 
@@ -181,7 +231,8 @@ impl Scanner {
         let l = &p.lanes[i];
         let near = std::mem::replace(&mut *l.near.lock().unwrap(), Nearest::new(0, 0)).done();
         let mut out = Vec::with_capacity(near.len());
-        near_plain(&p.reqs[l.req].asked[l.vector][l.set], &near, &self.all[l.set], &mut out);
+        let asked = &p.reqs[l.req].asked[l.vector][l.set];
+        if self.plan.glance { near_fast(self.plan.kernel, asked, &near, &self.all[l.set], &mut out) } else { near_plain(asked, &near, &self.all[l.set], &mut out) }
         cut_near(&mut out, self.plan.keep);
         *l.found.lock().unwrap() = out;
     }
@@ -327,7 +378,7 @@ impl Setup {
     }
 }
 
-/// WAY: today | words joined by "+": plain, v3, best (the instructions); split; share<N>; batch; onelook.
+/// WAY: today | words joined by "+": plain, v3, best (the instructions); glance (the second glance with them too); split; share<N>; batch; onelook.
 fn setup(way: &str, h: Home, sets: usize) -> Result<Setup> {
     let all: Arc<Vec<Held>> = Arc::new((0..sets).map(|s| held(s, h)).collect::<Result<_>>()?);
     let words: Vec<&str> = way.split('+').collect();
@@ -337,7 +388,7 @@ fn setup(way: &str, h: Home, sets: usize) -> Result<Setup> {
     let mut s = Setup { all: all.clone(), db: Places::open()?, way: w, scanner: None, batch: has("batch"), one_look: has("onelook"), gate: (Mutex::new(cpus), Condvar::new()), spent: Default::default() };
     if !has("today") {
         let name = words.iter().find(|w| ["plain", "v3", "best"].contains(w)).copied().unwrap_or("best");
-        let plan = Plan { kernel: kernel(name), split: has("split"), share: words.iter().find_map(|w| w.strip_prefix("share")?.parse().ok()).unwrap_or(1), keep: s.keep() };
+        let plan = Plan { kernel: kernel(name), glance: has("glance"), split: has("split"), share: words.iter().find_map(|w| w.strip_prefix("share")?.parse().ok()).unwrap_or(1), keep: s.keep() };
         let scanner = Arc::new(Scanner { all, plan, state: Mutex::default(), wake: Condvar::new(), passes: 0.into(), asked: 0.into() });
         for me in 0..cpus { let x = scanner.clone(); std::thread::spawn(move || x.work(me)); }
         s.scanner = Some(scanner);
@@ -429,7 +480,7 @@ pub fn same(a: &[String]) -> Result<()> {
     let (old, new) = (setup("today", Home::None, sets)?, setup(&way, Home::None, sets)?);
     let asked = asked(sets)?;
     let n: usize = std::env::var("VB_ASK").ok().and_then(|v| v.parse().ok()).unwrap_or(asked.vectors.len());
-    let (differ, seen) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (differ, seen, sets_differ, swapped) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     each(n.div_ceil(m), 12, |g| {
         let q = &asked.vectors[g * m..((g + 1) * m).min(n)];
         let sorted = |mut x: Vec<Near>| -> Vec<(u32, usize, u32)> { x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2)))); x.into_iter().map(|x| (x.0.to_bits(), x.1, x.2)).collect() };
@@ -437,10 +488,14 @@ pub fn same(a: &[String]) -> Result<()> {
             let (x, y) = (sorted(x), sorted(y));
             seen.fetch_add(x.len(), Ordering::Relaxed);
             differ.fetch_add(usize::from(x != y), Ordering::Relaxed);
+            let was: std::collections::HashSet<(usize, u32)> = x.iter().map(|x| (x.1, x.2)).collect();
+            let gone = x.len() - y.iter().filter(|y| was.contains(&(y.1, y.2))).count();
+            swapped.fetch_add(gone, Ordering::Relaxed);
+            sets_differ.fetch_add(usize::from(gone > 0), Ordering::Relaxed);
         }
         Ok(())
     })?;
     let p = new.scanner.as_ref().unwrap();
-    say(json!({"step": "same candidates", "way": way, "kernel": format!("{:?}", p.plan.kernel), "sets": sets, "vectors": m, "fault": std::env::var("QD_FAULT").unwrap_or_default(), "questions": n, "candidates": seen.load(Ordering::Relaxed), "questions_that_differ": differ.load(Ordering::Relaxed), "requests_a_pass": (p.asked.load(Ordering::Relaxed) as f64 / p.passes.load(Ordering::Relaxed).max(1) as f64 * 10.0).round() / 10.0}));
+    say(json!({"step": "same candidates", "way": way, "kernel": format!("{:?}", p.plan.kernel), "sets": sets, "vectors": m, "fault": std::env::var("QD_FAULT").unwrap_or_default(), "questions": n, "candidates": seen.load(Ordering::Relaxed), "questions_that_differ": differ.load(Ordering::Relaxed), "questions_with_other_candidates": sets_differ.load(Ordering::Relaxed), "candidates_exchanged": swapped.load(Ordering::Relaxed), "requests_a_pass": (p.asked.load(Ordering::Relaxed) as f64 / p.passes.load(Ordering::Relaxed).max(1) as f64 * 10.0).round() / 10.0}));
     Ok(())
 }

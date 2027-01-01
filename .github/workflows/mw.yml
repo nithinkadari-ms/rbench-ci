@@ -1,5 +1,5 @@
 name: mw
-run-name: "smoke: two small sets"
+run-name: "language smoke: zh"
 on:
   push:
     branches: [idea-meili-words]
@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: mw
+  group: mw-lang
   cancel-in-progress: true
 env:
   DATA: ""
@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 4
-      matrix: { set: [{"n":"scifact","q":1200,"r":300},{"n":"nfcorpus","q":3300,"r":300}] }
+      matrix: { set: [{"n":"zh","l":"zh","r":200}] }
     name: ${{ matrix.set.n }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
@@ -61,19 +61,14 @@ jobs:
         with: { name: bin, path: bin }
       - name: Tools
         run: |
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers numpy
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q sentence-transformers numpy pandas pyarrow
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in bin/bin.enc | tar xzf - -C bin; lscpu | grep 'Model name'
-      - name: Data
+      - uses: actions/cache@v4
+        with: { path: "tok/target", key: tok-1 }
+      - name: Charabia
+        run: cd tok; cargo build --release --message-format short > build.log 2>&1 || { grep -E '^src/|^error' build.log | cut -c1-400 | head -40; exit 1; }
+      - name: Language
         run: |
-          if [ -n "$DATA" ] && gh run download "$DATA" -R ${{ github.repository }} -n "d-${{ matrix.set.n }}" -D e; then openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in e/d.enc | tar xzf -; cat d/data.txt
-          else
-            docker run -d -p 7700:7700 -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:latest > /dev/null; sleep 8; curl -s localhost:7700/version | cut -c1-200; mkdir -p d
-            python mw/py/data.py ${{ matrix.set.n }} d ${{ matrix.set.q }} 2> err.txt | tee d/data.txt; [ "${PIPESTATUS[0]}" = 0 ] || { tail -5 err.txt; exit 1; }
-          fi
-          tar czf - d | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out d.enc
-      - uses: actions/upload-artifact@v4
-        with: { name: "d-${{ matrix.set.n }}", path: d.enc, retention-days: 3, compression-level: 0 }
-      - name: Lists
-        run: for s in typo compound plain; do bin/mw d $s p-$s.json 2> err.txt || { tail -3 err.txt | cut -c1-300; exit 1; }; done
-      - name: Judge
-        run: for s in typo compound plain; do python mw/py/judge.py d $s p-$s.json ${{ matrix.set.r }} 2> err.txt || { tail -5 err.txt; exit 1; }; done
+          for l in ${{ matrix.set.l }}; do
+            { python mw/py/multi.py $l d-$l 40000 && tok/target/release/tok d-$l $l && bin/mw lang d-$l && python mw/py/lang.py d-$l $l ${{ matrix.set.r }}; } 2> err.txt || { tail -5 err.txt | cut -c1-300; exit 1; }; rm -rf d-$l
+          done

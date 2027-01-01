@@ -17,6 +17,8 @@ use tantivy::query::{BooleanQuery, BoostQuery, DisjunctionMaxQuery, FuzzyTermQue
 use tantivy::schema::{Field, IndexRecordOption, Value as _};
 use tantivy::{Searcher, TantivyDocument, Term};
 
+mod lang;
+
 const TOP: usize = 100;
 const POOL: usize = 150;
 const STOP: &str = " the and for are was were with that this from what which who whom how why when where does did has have had not all any can could should would will into about there their them they you your our its his her list show tell give find ";
@@ -166,6 +168,7 @@ fn s(v: &Value, k: &str) -> String { v[k].as_str().unwrap_or("").to_string() }
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
+    if a[1] == "lang" { return lang::lang(&a[2]) }
     let (dir, set, out) = (&a[1], &a[2], &a[3]);
     let docs = read(&format!("{dir}/corpus.jsonl"))?;
     let qs: Vec<String> = read(&format!("{dir}/q-{set}.jsonl"))?.iter().map(|q| s(q, "text")).collect();

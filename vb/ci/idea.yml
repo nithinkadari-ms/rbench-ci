@@ -49,7 +49,7 @@ jobs:
       - name: Fetch
         run: |
           [ -n "$ARTIFACT_KEY" ] || exit 1; mkdir -p bin tmp parts; R="-R $GITHUB_REPOSITORY"; pip install -q numpy "psycopg[binary]"; docker pull -q pgvector/pgvector:0.8.0-pg17
-          [ ${{ matrix.plan }} = full ] && exit 0
+          [ ${{ matrix.plan }} = full2 ] && exit 0
           open() { openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in $1 -out bin/$2; chmod +x bin/$2; }
           for x in $BINS; do p=${x%%:*}; r=${x##*:}; [ $r = here ] && r=$GITHUB_RUN_ID; gh run download $r $R -n bin-$p -D tmp/$p; if [ -f tmp/$p/bin.enc ]; then open tmp/$p/bin.enc $p; else for f in tmp/$p/*.enc; do open $f $(basename $f .enc); done; fi; done; ls bin
           gh run download $QUESTIONS $R -n judged-questions -D tmp/q; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in tmp/q/give.enc | zstd -dc | tar xf -; rm -rf tmp/q

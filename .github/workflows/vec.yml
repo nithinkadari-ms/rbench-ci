@@ -10,7 +10,7 @@ env:
   GH_TOKEN: ${{ github.token }}
   VECTORS: "53101143641"
   QUESTIONS: "52693871856"
-  BINS: "qd:here tq:53100571440"
+  BINS: "qd:here"
   QDRANT: 59dc45d1027ff33546093a6448b28a53d719544b
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -37,7 +37,7 @@ jobs:
   measure:
     needs: build
     if: "!cancelled() && contains(github.event.head_commit.message, 'run')"
-    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [qd_smoke, tq_ada, tq_co] } }
+    strategy: { fail-fast: false, max-parallel: 4, matrix: { plan: [full2] } }
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
@@ -49,7 +49,7 @@ jobs:
       - name: Fetch
         run: |
           [ -n "$ARTIFACT_KEY" ] || exit 1; mkdir -p bin tmp parts; R="-R $GITHUB_REPOSITORY"; pip install -q numpy "psycopg[binary]"; docker pull -q pgvector/pgvector:0.8.0-pg17
-          [ ${{ matrix.plan }} = full ] && exit 0
+          [ ${{ matrix.plan }} = full2 ] && exit 0
           open() { openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in $1 -out bin/$2; chmod +x bin/$2; }
           for x in $BINS; do p=${x%%:*}; r=${x##*:}; [ $r = here ] && r=$GITHUB_RUN_ID; gh run download $r $R -n bin-$p -D tmp/$p; if [ -f tmp/$p/bin.enc ]; then open tmp/$p/bin.enc $p; else for f in tmp/$p/*.enc; do open $f $(basename $f .enc); done; fi; done; ls bin
           gh run download $QUESTIONS $R -n judged-questions -D tmp/q; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in tmp/q/give.enc | zstd -dc | tar xf -; rm -rf tmp/q

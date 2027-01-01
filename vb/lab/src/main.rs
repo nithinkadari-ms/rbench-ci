@@ -493,7 +493,12 @@ fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "tq")]
+        "tq" => tq::run(&what, dims, &all, sets)?,
         _ => return Err(anyhow!("unknown")),
     }
     Ok(())
 }
+
+#[cfg(feature = "tq")]
+mod tq;

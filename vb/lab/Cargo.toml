@@ -8,6 +8,10 @@ publish = false
 vb = { path = "../common" }
 rq = { path = "../rq" }
 half = "2.7"
+quantization = { path = "../../qdrant/lib/quantization", features = ["testing"], optional = true }
+common = { path = "../../qdrant/lib/common/common", features = ["testing"], optional = true }
+[features]
+tq = ["dep:quantization", "dep:common"]
 [profile.release]
 debug = false
 codegen-units = 1

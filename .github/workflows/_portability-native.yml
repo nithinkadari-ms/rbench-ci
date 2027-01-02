@@ -412,11 +412,17 @@ jobs:
           missing = sorted(pinned - tests)
           if missing:
               sys.exit("pinned to a shard but not in the build: " + ", ".join(missing))
-          print("\n".join(sorted(tests - pinned)))
+          # Bytes: on Windows a text would get carriage returns, and cargo would not know the names.
+          sys.stdout.buffer.write("".join(name + "\n" for name in sorted(tests - pinned)).encode())
           PY
             then
               test_args=(--lib --bins)
-              while IFS= read -r target; do test_args+=(--test "${target%$'\r'}"); done < "$OUT/logs/rest-targets.txt"
+              while IFS= read -r target; do
+                case "$target" in
+                  "" | *[!A-Za-z0-9_-]*) echo "::error::not a test's name: $(printf %q "$target")"; status=1 ;;
+                  *) test_args+=(--test "$target") ;;
+                esac
+              done < "$OUT/logs/rest-targets.txt"
               echo "$(wc -l < "$OUT/logs/rest-targets.txt") integration tests run here, $(echo $targets | wc -w) in other shards"
             else
               echo "::error::could not choose the tests of this shard"

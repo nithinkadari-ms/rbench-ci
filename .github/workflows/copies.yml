@@ -39,7 +39,7 @@ jobs:
           from=src/crates/contextual-index; mkdir -p make/src engine/src engine/tests
           cp $from/tests/copies_reference/make.rs make/src/main.rs; cp $from/tests/copies_reference/cases.rs make/src/
           printf '[package]\nname = "make"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nrq = { path = "../tested/vb/rq" }\n[workspace]\n' > make/Cargo.toml
-          cp -r $from/tests/copies_reference engine/tests/; cp $from/src/copies.rs engine/src/
+          cp -r $from/tests/copies_reference engine/tests/; cp -r $from/src/copies.rs $from/src/copies engine/src/
           printf '[package]\nname = "engine"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n' > engine/Cargo.toml
           printf 'pub mod copies;\npub mod error {\n    #[derive(Debug)]\n    pub enum IndexError {\n        Invalid(String),\n    }\n}\n' > engine/src/lib.rs
           [ -e engine/tests/copies_reference/reference.txt ] || : > engine/tests/copies_reference/reference.txt
@@ -60,6 +60,7 @@ jobs:
               [ -e first.txt ] || cp out.txt first.txt
               cmp out.txt first.txt && echo "$cpu $how: tested program as the first build" || bad=1
               if cmp -s out.txt src/crates/contextual-index/tests/copies_reference/reference.txt; then echo "$cpu $how: tested program as the saved file"; else echo "$cpu $how: SAVED FILE DIFFERS"; bad=1; fi
+              [ -z "$how" ] || (cd engine && cargo test -q $how measured -- --ignored --nocapture 2>/dev/null | grep SPEED | sed "s/^/$cpu: /")
               (cd engine && cargo test -q $how > ../test.log 2>&1) && echo "$cpu $how: engine $(grep 'test result' test.log | head -1)" || { echo "$cpu $how: engine failed"; grep -E '^error|panicked|^test .*FAILED|test result' -A4 test.log | cut -c1-200 | head -40; bad=1; }
             done
           done

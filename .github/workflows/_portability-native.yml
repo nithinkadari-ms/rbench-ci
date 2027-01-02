@@ -330,7 +330,7 @@ jobs:
       - name: Test
         id: test
         if: (success() || failure()) && matrix.shard != 'prepare'
-        timeout-minutes: 90
+        timeout-minutes: 120
         env:
           CONTEXTUAL_TEST_POSTGRES_URL: postgres://contextual:contextual@localhost:5432/contextual_test
           CONTEXTUAL_REQUIRE_POSTGRES: "1"
@@ -352,15 +352,20 @@ jobs:
             ulimit -c unlimited || cores=""
           fi
           # As in build.yml, select named binaries from the workspace so features match the full
-          # build. The rest shard runs that full suite with the pinned tests skipped by exact name.
+          # build. The rest shard runs every target of that build that is pinned to no other shard
+          # (read from the build itself, so a new target always runs), and the doc tests.
           ingest="ingest_job"
           edge_render="large_csv edge_files render corpus"
           worker="tables trust forms formulas charts pool tools"
+          datasets="dataset_files"
+          kb="dataset_readings datasets kb kb_bots kb_deletes kb_files kb_reuse kb_settings kb_users"
           case "$SHARD" in
             ingest) targets="$ingest" ;;
             edge-render) targets="$edge_render" ;;
             worker) targets="$worker" ;;
-            rest) targets="$ingest $edge_render $worker" ;;
+            datasets) targets="$datasets" ;;
+            kb) targets="$kb" ;;
+            rest) targets="$ingest $edge_render $worker $datasets $kb" ;;
             *) echo "::error::unknown test shard $SHARD"; exit 1 ;;
           esac
           cargo_test=(cargo test --workspace --exclude contextual-py --all-features --no-fail-fast)
@@ -398,17 +403,23 @@ jobs:
               echo "::error::could not list the full test build (see logs/test-inventory.log in the artifact)"
               status=1
             fi
-            if "${cargo_test[@]}" "${test_args[@]}" -- --list > "$OUT/logs/pinned.txt" 2> "$OUT/logs/pinned.log"; then
-              test_args=(-- --exact)
-              while IFS= read -r entry; do
-                case "${entry%$'\r'}" in
-                  *': test'|*': benchmark') test_args+=(--skip "${entry%:*}") ;;
-                esac
-              done < "$OUT/logs/pinned.txt"
-              echo "skipping $(((${#test_args[@]} - 2) / 2)) tests of the pinned integration tests"
+            test_args=()
+            if [ "$status" = 0 ] && python -I - "$OUT" $targets > "$OUT/logs/rest-targets.txt" <<'PY'
+          import pathlib, sys
+          rows = (pathlib.Path(sys.argv[1]) / "expected.tsv").read_text(encoding="utf-8").splitlines()
+          tests = {row.split("\t")[3] for row in rows if row.split("\t")[2] == "test"}
+          pinned = set(sys.argv[2:])
+          missing = sorted(pinned - tests)
+          if missing:
+              sys.exit("pinned to a shard but not in the build: " + ", ".join(missing))
+          print("\n".join(sorted(tests - pinned)))
+          PY
+            then
+              test_args=(--lib --bins)
+              while IFS= read -r target; do test_args+=(--test "${target%$'\r'}"); done < "$OUT/logs/rest-targets.txt"
+              echo "$(wc -l < "$OUT/logs/rest-targets.txt") integration tests run here, $(echo $targets | wc -w) in other shards"
             else
-              echo "::error::could not list the pinned tests (see logs/pinned.log in the artifact)"
-              test_args=()
+              echo "::error::could not choose the tests of this shard"
               status=1
             fi
           fi
@@ -422,6 +433,11 @@ jobs:
             test_args+=(--show-output)
             python "$CI_DIR/run_tests.py" --name test --log "$OUT/logs/test.log" --summary "$OUT/tests.json" \
               --manifest "$OUT/ran.tsv" -- "${cargo_test[@]}" "${test_args[@]}" || status=1
+            if [ "$SHARD" = rest ]; then
+              # Into the same log: the manifest is then that of both runs.
+              python "$CI_DIR/run_tests.py" --name test-doc --log "$OUT/logs/test.log" --summary "$OUT/tests.json" \
+                --manifest "$OUT/ran.tsv" -- "${cargo_test[@]}" --doc -- --show-output || status=1
+            fi
           fi
           if [ "$SHARD" = rest ]; then
             python "$CI_DIR/run_tests.py" --name test-e2e-example --log "$OUT/logs/test-e2e.log" --summary "$OUT/tests.json" -- \
@@ -564,7 +580,7 @@ jobs:
           path: ${{ runner.temp }}/inputs
 
       - name: Restore shared inputs
-        if: (success() || failure()) && matrix.shard != 'prepare' && matrix.shard != 'rest'
+        if: (success() || failure()) && (matrix.shard == 'ingest' || matrix.shard == 'edge-render' || matrix.shard == 'worker')
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -747,6 +763,8 @@ jobs:
               "ingest": "parse parse_crlf eol",
               "edge-render": "render corpus_eval",
               "worker": "pyext_cargo python_smoke agent_tests",
+              "datasets": "postgres test",
+              "kb": "postgres test",
               "rest": "postgres postgres_tls test clippy",
           }
           stages = {k: os.environ["S_" + k].replace("skipped", "") or "skipped" for k in owned[sys.argv[2]].split()}
@@ -799,12 +817,13 @@ jobs:
   # Rest covers the full test inventory and saves the common Rust cache. It can run
   # alongside preparation since it only needs its own Cargo test build.
   rest:
-    name: rest
+    name: ${{ matrix.shard }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 355
     strategy:
+      fail-fast: false
       matrix:
-        shard: [rest]
+        shard: [rest, datasets, kb]
     env: *native-env
     defaults: *native-defaults
     steps: *native-steps

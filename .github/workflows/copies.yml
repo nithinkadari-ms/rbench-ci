@@ -13,6 +13,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        try: [1]
+        include:
+          - { os: ubuntu-latest, try: 2 }
+          - { os: ubuntu-latest, try: 3 }
+          - { os: ubuntu-latest, try: 4 }
+          - { os: ubuntu-latest, try: 5 }
+          - { os: windows-latest, try: 2 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -58,10 +65,10 @@ jobs:
           done
           exit $bad
       - name: Keep the made file
-        if: failure() && matrix.os == 'ubuntu-latest'
+        if: failure() && matrix.os == 'ubuntu-latest' && matrix.try == 1
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: tar czf - first.txt test.log | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out check.tgz.enc
       - uses: actions/upload-artifact@v4
-        if: failure() && matrix.os == 'ubuntu-latest'
+        if: failure() && matrix.os == 'ubuntu-latest' && matrix.try == 1
         with: { name: check-results, path: check.tgz.enc, retention-days: 3 }

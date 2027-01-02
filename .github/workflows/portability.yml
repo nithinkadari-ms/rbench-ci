@@ -307,7 +307,7 @@ jobs:
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
           PLATFORMS: linux-x64 linux-arm64 macos-arm64 windows-x64
-          SHARDS: ingest edge-render worker rest
+          SHARDS: ingest edge-render worker datasets kb rest
         run: |
           set -eo pipefail
           if [ -z "$ARTIFACT_KEY" ]; then
@@ -406,7 +406,7 @@ jobs:
           set -eo pipefail
           shards="$RUNNER_TEMP/shards"
           cargo_logs=()
-          for shard in ingest edge-render worker rest; do
+          for shard in ingest edge-render worker datasets kb rest; do
             cargo_logs+=(--cargo-log "$shards/shard-$PLATFORM-$shard/out/logs/test.log")
           done
           worker="$shards/shard-$PLATFORM-worker/out/logs"

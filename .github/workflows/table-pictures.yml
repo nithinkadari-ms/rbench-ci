@@ -1,0 +1,156 @@
+name: table-pictures
+
+# Measures the engine's `[tables] pictures` (see table_pictures/README.md). The commit measured
+# is in table_pictures/ref.
+
+on:
+  push:
+    branches: [table-pictures]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: table-pictures
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      models_key: ${{ steps.mk.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - id: ref
+        run: echo "ref=$(cat ci/table_pictures/ref)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: nithinkadari55/Contextual
+          ref: ${{ steps.ref.outputs.ref }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          persist-credentials: false
+          path: src
+      - name: Toolchain
+        working-directory: src
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          cache-on-failure: true
+      - id: mk
+        run: echo "key=e2e-models-${{ hashFiles('src/models/manifest.json') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: src/.models
+          key: ${{ steps.mk.outputs.key }}
+      - name: Models
+        working-directory: src
+        run: python3 scripts/fetch_models.py && du -sh .models
+      - name: Build
+        working-directory: src
+        run: cargo build --release -p contextual-worker --example e2e --example picture_tables
+      - name: Package
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp src/target/release/examples/e2e src/target/release/examples/picture_tables "$RUNNER_TEMP/bin/"
+          find src/target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp {} "$RUNNER_TEMP/bin/" \;
+          tar czf - -C "$RUNNER_TEMP" bin | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/bin.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: ${{ runner.temp }}/bin.tgz.enc
+          retention-days: 3
+
+  read:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        # All: pubtabnet, fintabnet, drawn, photos, chartqa, plotqa, charxiv, doclaynet-1, doclaynet-2,
+        # doclaynet-3, screens, forms, photographs, diagrams, flowcharts, infographics, lookalikes, receipts
+        set: [drawn, photos, lookalikes, doclaynet-1]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Pictures
+        run: |
+          pip -q install "datasets==3.6.0" pillow beautifulsoup4 python-docx python-pptx pypdfium2 playwright
+          case "${{ matrix.set }}" in drawn|lookalikes) playwright install --with-deps chromium > /dev/null ;; esac
+          cd table_pictures
+          HF_HUB_DISABLE_PROGRESS_BARS=1 python sets.py "${{ matrix.set }}" "$RUNNER_TEMP/out" 2> "$RUNNER_TEMP/sets.log" \
+            || { grep -E "^[A-Za-z_.]*(Error|Exception|Exit)" "$RUNNER_TEMP/sets.log" | cut -c1-300 | tail -3; exit 1; }
+      - uses: actions/cache/restore@v4
+        with:
+          path: src/.models
+          key: ${{ needs.build.outputs.models_key }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin
+          path: ${{ runner.temp }}
+      - name: Read
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/bin.tgz.enc" | tar xzf - -C "$RUNNER_TEMP"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/bin/e2e" env "$PWD/src/.models" > "$RUNNER_TEMP/env.json"
+          env -u ARTIFACT_KEY python table_pictures/read.py "$RUNNER_TEMP" "$PWD/src/.models"
+      - name: Encrypt
+        if: success() || failure()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -d "$RUNNER_TEMP/out" ] || exit 0
+          find "$RUNNER_TEMP/out" -maxdepth 1 -type f ! -name '*.jsonl' -delete
+          tar czf - -C "$RUNNER_TEMP/out" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/read-${{ matrix.set }}.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: read-${{ matrix.set }}
+          path: ${{ runner.temp }}/read-${{ matrix.set }}.tgz.enc
+          if-no-files-found: ignore
+          retention-days: 3
+
+  score:
+    needs: read
+    if: success() || failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: read-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/enc
+      - name: Score
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -e
+          for f in "$RUNNER_TEMP"/enc/read-*.tgz.enc; do
+            name=$(basename "$f" .tgz.enc); mkdir -p "$RUNNER_TEMP/res/$name"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$f" | tar xzf - -C "$RUNNER_TEMP/res/$name"
+          done
+          python3 table_pictures/score.py "$RUNNER_TEMP/res" "$RUNNER_TEMP/report"
+          tar czf - -C "$RUNNER_TEMP/report" . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/check.tgz.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: check-results
+          path: ${{ runner.temp }}/check.tgz.enc
+          retention-days: 3
